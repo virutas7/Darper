@@ -1,66 +1,97 @@
 # Darper
 
-Darper runs an Xbox Series title natively on Windows from files you supply: the title's own x86-64 code runs on the PC, and the console's system and graphics are provided by Darper.
+**Darper** es un proyecto derivado que fusiona **Darner** y **LarpCity (`larp`)**: dos capas de
+compatibilidad (GPL-3.0-or-later) que ejecutan de forma nativa en Windows un título de Xbox Series a
+partir de los archivos que aporta el usuario. El código x86-64 del propio título corre en el PC y
+Darper hace de sistema y de gráficos de la consola (D3D12).
 
-**This repository contains no game files, code or assets.** You need your own copy of the game. Darper is not affiliated with or endorsed by the game's developer or publisher.
+**Este repositorio no contiene archivos, código ni recursos de ningún juego.** Darper no está
+afiliado ni respaldado por el desarrollador o el editor del juego.
 
-> **Branch `base-next`:** Darper on its new base. It is being set up and has no release yet. Releases and support for players stay on `main` until it switches. See [CARRY.md](CARRY.md) for the features still to bring over and [PARITY.md](PARITY.md) for the checks before the switch.
+## Cómo se hizo la fusión
 
-- Repository: https://git.gtahub.st/TrustNo1/Darper
-- Help and bug reports: the Darper Fluxer server and the repository's issues (attach `darper zip-logs`).
+No es un "copiar y pegar": las dos ramas comparten un antepasado común real
+(LarpCity `0fb659f67`, la base sobre la que Darner montó su `base-next`), así que Darper es un
+**merge a tres bandas** de verdad:
 
-## Documentation
-
-| Guide | What it covers |
-|---|---|
-| [Setup and save migration](docs/setup-and-quickstart.md) | Folder layout, `nv-profile`, `series-s` / `series-x`, laptop GPU choice, save transfers |
-| [Troubleshooting](docs/troubleshooting-and-crashes.md) | Exit codes and crash offsets |
-| [Controls and input](docs/controls-and-input.md) | Mouse and keyboard, DualSense, `controls.ini`, `mods\` |
-| [FAQ](docs/faq.md) | Common questions |
-| [Switches](docs/environment-variables.md) | Every `darper.exe` command and `DARPER_*` switch |
-
-## Folders
-
-- Saves and settings: `%LOCALAPPDATA%\darper\data` (the same place as earlier Darper builds, so saves carry over).
-- Caches: `%LOCALAPPDATA%\darper\cache-next`. This is not `cache`, because earlier Darper builds keep other formats there.
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
-
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p darper
-# Then copy target\release\darper.exe into your Darper\bin\ folder!
+```
+* Darper: merge LarpCity (larp main d0508671) into Darner (main 2d530f88)
+|\
+| * LarpCity main d0508671      (532 commits sobre la base)
+* | Darner main 2d530f88        (105 commits sobre la base)
+|/
+* common base (larp 0fb659f6)
 ```
 
-### Running a source build in place
+Antes del merge se renombraron los tres árboles (`darner`/`larp` -> `darper`, `DARNER_*`/`LARP_*`
+-> `DARPER_*`) para que solo quedaran los conflictos reales: 45 archivos, resueltos a mano uno a uno
+(ver `MERGE.md`).
 
-`cargo build --release -p darper` makes `target\release\darper.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\darper.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `darper.exe` into a FULL package's `Darper\bin\` (above) gives it all of them. To run `target\release\darper.exe` where it was built, give it each piece:
+## Qué trae de cada uno
 
-| Runtime piece | Where `darper.exe` looks | For `target\release\darper.exe` |
-|---|---|---|
-| Replacement shaders | `DARPER_SHADER_REPLACE`, else `shader-replace\` beside `darper.exe`, else the build tree's `target\shader-replace` | Nothing to do: `target\release\darper.exe` finds `target\shader-replace` on its own (#1897). With a custom `CARGO_TARGET_DIR`, set `DARPER_SHADER_REPLACE` to that folder's `shader-replace`. Do not point it at `shaders\replace\`: those are the HLSL sources, and every file there is refused. |
-| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside `darper.exe` | Copy the package's `bin\D3D12\` folder to `target\release\D3D12\`, or take `D3D12Core.dll` and `d3d12SDKLayers.dll` from `build\native\bin\x64\` of the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) (the version `apps/darper/src/agility.rs` asks for). Without it, darper runs on Windows' own D3D12 runtime, logs `D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside darper.exe)`, and byte-offset buffer views are off. |
-| DLSS | `DARPER_DLSS_PATH`, else `dlss\` beside `darper.exe` | Copy the package's `bin\dlss\` to `target\release\dlss\`, or set `DARPER_DLSS_PATH` to it. |
-| FSR | `DARPER_FSR_PATH`, else `fsr\` beside `darper.exe` | Copy the package's `bin\fsr\` to `target\release\fsr\`, or set `DARPER_FSR_PATH` to it. With neither, FSR is unavailable. |
-| SDL3 (pads, optional) | `DARPER_SDL_PATH`'s folder, else `SDL3.dll` beside `darper.exe` | Not in the release package. If you want it (Switch Pro, 8BitDo and generic pads), take `SDL3.dll` from an official SDL 3.4.x or newer Windows x64 release, as in [controls-and-input.md §3](docs/controls-and-input.md#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads). Put it in `target\release\`, or set `DARPER_SDL_PATH` to its folder. A DualSense read through SDL gets no adaptive triggers or light bar effects. Without it, darper's own backend reads XInput pads and DualSense / DualShock 4 pads over HID. By default it reads the PlayStation pads only while no XInput pad is connected. `DARPER_DUALSENSE=1` reads both kinds, and `DARPER_DUALSENSE=0` reads no PlayStation pad. |
+### De LarpCity (bajo nivel, traductor de shaders y rendimiento)
+- **Optimizador de bitcode DXIL** (`darper-shader/src/emit/bitcode/opt.rs`, +2.700 líneas) y
+  bajada de GFX10 a DXIL mejorada (`emit/lower.rs`, +3.600 líneas):
+  - `rawBufferLoad` sin el clamp `UMin` cuando el offset está probado dentro de rango.
+  - `FMax/FMin` sin las 9 instrucciones de orden `-0/+0` cuando es imposible (constantes, mismo
+    operando, ambos no negativos).
+  - Multiplicación "legacy" sin comparaciones cuando los factores son finitos y no negativos (deja
+    al driver emitir FFMA).
+  - Handles de heap de descriptores sin clamp cuando el índice ya está acotado.
+- Arreglos por hash de shader: `BOUNDED_SCALAR_READS`, `ROUNDED_POINT_SAMPLES`, `fog_tile_bounds`.
+- `CB_SHADER_MASK` en los pixel shaders (exports de color compactados correctamente).
+- Reloj de frames con límite de FPS a cualquier valor (#3556), espera de fence a 25 ms en vez de 1 ms.
+- `Present` bajo el lock de la cola gráfica, pool reutilizable de buffers de subida del overlay
+  (sin `CreateCommittedResource` en cada refresco), reescalado del panel por filas (caché).
+- Write-watch y registro de buffers sin pisar sombras viejas (`insert_entry`).
+- Opciones del título: HDR10 (paper white / pico de nits en vivo), FOV por vista, viñeta, grano,
+  destellos, *weather fix*, configuración recomendada para tu PC (F1 > Herramientas).
+- Thunk de `INSERTQ` (CPU sin SSE4a), `memcheck`, `sessionwatch`, `copyheaps`, `hwinfo`.
+- Ratón y teclado: clics que no se pierden entre polls, rueda con pasos separados, Tab+Q en el
+  vehículo, rueda radial por paneles (`DARPER_WHEEL_RADIAL_PANELS`), conducción con teclado en vivo.
 
-`darper.exe` links the Visual C++ runtime dynamically (it imports `MSVCP140.dll` and `VCRUNTIME140.dll`). Copied to a PC without the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe), it will not start, so install that there first.
+### De Darner (renderizado, memoria y experiencia)
+- Menú F1 completo de Darner (imagen, efectos, iluminación, memoria, generación de frames, pantalla,
+  estadísticas, controles, herramientas, avanzado).
+- **CAS** (AMD FidelityFX Contrast Adaptive Sharpening), efectos de pantalla quitados en la
+  traducción del shader (`emit/postfx.rs`), LOD bias, modo sin RT con iluminación sustituta.
+- **ReBAR** (pools en memoria de vídeo visible por la CPU), guardas de memoria para tarjetas
+  pequeñas, *RAM trim*, guarda de memoria de compilación, *early depth*.
+- **Precarga de shaders** (`darper preload`), panel de estadísticas F3 por fases, 1440p nativo,
+  ritmo de frames (`DARPER_PACE`), ahorro en reposo, mandos genéricos HID y Stadia.
+- Shaders de reemplazo **dentro del exe**: basta con `darper.exe`.
+- Descarga verificada de DLSS/Streamline (firmas de NVIDIA) y FSR (SHA-256 de AMD) al primer arranque.
 
-With no DLSS or FSR folder, nothing answers the title's upscaler and its own path runs; on NVIDIA with `series-s` that path can leave the 3D scene black (#81). Give darper the `dlss\` folder (or `DARPER_UPSCALER=dlss` with `DARPER_DLSS_PATH`) before reporting a black picture from a source build.
+## Compilación
 
-A launch from the repository root, in PowerShell:
+Requisitos: Windows 10/11 x64, Rust estable, Visual Studio Build Tools (C++) y Windows SDK (`dxc.exe`).
 
 ```powershell
-$env:DARPER_DLSS_PATH = 'C:\path\to\dlss'      # folder with nvngx_dlss.dll
-$env:DARPER_UPSCALER  = 'dlss'
-& .\target\release\darper.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-s
+# Build de Darper: LTO completo + 1 unidad de código, optimizado para la CPU donde se compila
+$env:RUSTFLAGS = '-C target-cpu=native'
+$env:DARPER_BUILD = 'v1.0.0'
+cargo build --profile darper -p darper
+# -> target\darper\darper.exe
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for PR rules.
+`cargo build --release -p darper` también funciona (perfil normal, portable).
 
-## Licence and credits
+## Uso
 
-Darper is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)). Its sources, upstream projects and contributors are credited in [NOTICE.md](NOTICE.md).
+Pon `darper.exe` junto a `game_scarlett_master.exe` (tu propia copia del juego) y ábrelo con doble
+clic, o desde PowerShell:
+
+```powershell
+.\darper.exe run "C:\ruta\al\juego\game_scarlett_master.exe" --execute --console series-s
+```
+
+- `F1` / `F10`: menú de ajustes de Darper. `F3`: estadísticas.
+- Partidas y ajustes: `%LOCALAPPDATA%\darper\data`. Caché: `%LOCALAPPDATA%\darper\cache`.
+- `D3D12\D3D12Core.dll` (Agility SDK 1.620.2) junto al exe activa el runtime D3D12 nuevo.
+- `darper get-dlss` / `darper get-fsr` descargan los SDK de NVIDIA / AMD.
+- NVIDIA: `darper nv-profile --mb 1024` (PowerShell como administrador) para el heap de shaders.
+
+## Licencia y créditos
+
+GPL-3.0-or-later ([LICENSE](LICENSE)). Créditos de Darner, LarpCity, VIctory y del resto de proyectos
+de los que viene el código en [NOTICE.md](NOTICE.md).

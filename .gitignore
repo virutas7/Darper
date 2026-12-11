@@ -23,3 +23,6 @@ linux.env
 .direnv/
 devenv.local.nix
 devenv.local.yaml
+
+# Darper's ready-to-copy package (built exe + Agility SDK)
+/dist/

@@ -1,6 +1,25 @@
 # Notices and credits
 
-Darper is free software under the **GNU General Public License, version 3 or later** ([LICENSE](LICENSE)). This file is the one place where the projects Darper's code comes from are named. Elsewhere in the code and docs they are called "the original base", "an earlier fork" or "an earlier project".
+Darper is free software under the **GNU General Public License, version 3 or later** ([LICENSE](LICENSE)).
+
+## Darper
+
+Darper is a merge of two GPL-3.0-or-later projects, renamed (`darper` crates, program and folders,
+`DARPER_*` switches) and joined with a three-way merge on their common ancestor:
+
+- **Darner** by TrustNo1 and contributors, `git.gtahub.st/TrustNo1/Darner`, branch `main` at commit
+  `2d530f88` (its `base-next` line, which carries the earlier Darner `main`'s features listed in
+  [CARRY.md](CARRY.md)).
+- **LarpCity (`larp`)** by larpcity and contributors, `github.com/larpcity/larp`, branch `main` at commit
+  `d0508671`.
+- **Common ancestor:** LarpCity `0fb659f67`.
+
+In the text below, which comes from Darner's notice, "Darper" stands for Darner (the rename was
+mechanical) and "the new base" for LarpCity.
+
+## From Darner's notice
+
+This file is the one place where the projects Darper's code comes from are named. Elsewhere in the code and docs they are called "the original base", "an earlier fork" or "an earlier project".
 
 ## Where the code comes from
 
