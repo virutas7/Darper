@@ -231,14 +231,15 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 }
 
 /// Whether APU heap blocks stay in the process's working set
-/// (`DARPER_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
+/// (`DARPER_AUDIO_LOCK=1`, or Darper's `DARPER_AUDIO_HEAP_LOCK=1`, F1 >
+/// Memory > Keep audio in RAM: yes). The title's XMA input and rings live on this
 /// heap; when a long session has paged most of darper's committed memory out,
 /// a burst of new voices (a camera move) waits on those pages and the mixer
 /// misses its deadline, which is heard as crackle. Locking the heap keeps
 /// those pages resident. Off until asked; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("DARPER_AUDIO_LOCK"))
+    *ON.get_or_init(|| ["DARPER_AUDIO_LOCK", "DARPER_AUDIO_HEAP_LOCK"].into_iter().any(env_switch_on))
 }
 
 /// Locked APU heap bytes so far (`DARPER_AUDIO_LOCK`).

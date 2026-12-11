@@ -145,6 +145,11 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// The mode asked for now (`Mode` as a number), for the F3 panel.
+pub(crate) fn mode_now() -> u8 {
+    wanted_now()
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);

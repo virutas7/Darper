@@ -106,7 +106,7 @@ pub(crate) struct Shadow {
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
-    /// it ([`WINDOW_MAPPED_MOST`]).
+    /// it ([`window_mapped_most`]).
     mapped: bool,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
@@ -142,6 +142,13 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of a copy shaped as memory the GPU owns: a buffer placed in a pool of
+    /// card memory the CPU maps that IS the title's memory there
+    /// (`crate::rebar_pool`, `DARPER_REBAR_POOLS=1`; [`Shadow::rebar_copy`]).
+    /// Nothing is copied either way: the title writes the bytes the card
+    /// reads, and what shaders write is in title memory. The ticket counts
+    /// the placement alive in its pool until the copy goes.
+    rebar: Option<crate::rebar_pool::Ticket>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -252,7 +259,28 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
+/// `DARPER_CARD_BUFFERS_MIN_KB` (Darper's switch, F1 > Advanced > Card
+/// compares from) moves it ([`card_least`]).
 const CARD_LEAST: u64 = 1 << 20;
+
+/// The smallest title buffer whose copy goes to the card's memory, in bytes:
+/// [`CARD_LEAST`], or `DARPER_CARD_BUFFERS_MIN_KB` KiB when that is a number
+/// above 0 (64 is every title buffer: the copies are whole 64 KiB pieces).
+/// Copies under 1 MiB are nearly all there are and few bytes; in the PC's
+/// memory every load, store and atomic a shader does on them crosses the bus.
+/// The base's default stays 1 MiB (Darper's launcher sets 64).
+fn card_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| card_least_of(std::env::var("DARPER_CARD_BUFFERS_MIN_KB").ok().as_deref()))
+}
+
+/// [`card_least`] for the variable's value.
+fn card_least_of(kib: Option<&str>) -> u64 {
+    match kib.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(kib) if kib > 0 && kib < 1 << 20 => kib << 10,
+        _ => CARD_LEAST,
+    }
+}
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
@@ -293,7 +321,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (card_least(), CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -344,10 +372,105 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// and diagnostics.
 ///
 /// A window is mapped while the bytes are under this number and the card
-/// has room by the layer's budget, as for title buffers (`card_for`).
-const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// has room by the layer's budget, as for title buffers (`card_for`):
+/// `DARPER_WINDOWS_BAR_MB` (0 keeps every window in the PC's memory), else
+/// Darper's default ([`window_mapped_default`]).
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let video = host().and_then(|host| host.video_memory());
+        let big_card = video.is_some_and(|[budget, ..]| budget >= WINDOW_MAPPED_BIG_CARD);
+        // A small shared budget (under 10 GB) with card memory the CPU maps.
+        let shared_small = video.is_some_and(|[_, _, shared, _]| shared != 0 && shared < 10 << 30)
+            && !crate::barcap::forced_off();
+        let unset = window_mapped_default(shared_small, small_host_ram(), big_card);
+        let mb = std::env::var("DARPER_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset);
+        tracing::info!(mb, default_mb = unset, "windows in card memory the CPU maps, at most (DARPER_WINDOWS_BAR_MB)");
+        mb << 20
+    })
+}
 
-/// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
+/// The card's own budget from which a host that is neither of the small ones
+/// puts windows in card memory the CPU maps by itself: 16 GB cards (an RTX
+/// 5080 reports 15,209 MB), not 12 or 8 GB ones, whose render targets,
+/// texture floor and card copies arrive after the windows and need the room.
+const WINDOW_MAPPED_BIG_CARD: u64 = 14 << 30;
+
+/// Whether the PC has under 24 GB of RAM.
+fn small_host_ram() -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: a plain query into a struct of its size.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0) && m.ullTotalPhys < 24 << 30
+    })
+}
+
+/// [`window_mapped_most`] in MiB when `DARPER_WINDOWS_BAR_MB` is unset
+/// (Darper's default): 4096 when the shared budget is small and card memory
+/// can be mapped; else 3072 on a small host: Windows lets a card share at
+/// most half the RAM, and the windows filled that on a 16 GB PC (RTX 3060)
+/// about a minute into the world. Else 4096 on a card with a big budget
+/// ([`WINDOW_MAPPED_BIG_CARD`]): on an RTX 5080 16 GB with 32 GB of RAM the
+/// process's shared GPU memory was 1.6-2.4 GB lower in the world and the
+/// card's own 1.9-2.2 GB higher, with the picture unchanged. Other machines
+/// keep them in the PC's memory.
+fn window_mapped_default(shared_small: bool, small_ram: bool, big_card: bool) -> u64 {
+    if shared_small {
+        4096
+    } else if small_ram {
+        3072
+    } else if big_card {
+        4096
+    } else {
+        0
+    }
+}
+
+/// `DARPER_WINDOWS_BAR_PERCENT` (50 to 97), if set: a window is then made in
+/// card memory the CPU maps while the card's use stays under that share of
+/// its budget, in place of the layer's four fifths (`crate::cardmem::may_place`).
+fn window_mapped_percent_explicit() -> Option<u64> {
+    static P: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("DARPER_WINDOWS_BAR_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|p| p.clamp(50, 97))
+    })
+}
+
+/// Whether a window of `size` fits under `pct` of the card's budget.
+fn window_mapped_fits_percent(video: Option<[u64; 4]>, size: u64, pct: u64) -> bool {
+    match video {
+        Some([budget, used, ..]) if budget != 0 => used.saturating_add(size) <= budget / 100 * pct,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod window_mapped_default_tests {
+    use super::{window_mapped_default, window_mapped_fits_percent};
+
+    #[test]
+    fn big_cards_get_windows_in_card_memory_small_hosts_as_before() {
+        for big_card in [false, true] {
+            assert_eq!(window_mapped_default(true, true, big_card), 4096);
+            assert_eq!(window_mapped_default(true, false, big_card), 4096);
+            assert_eq!(window_mapped_default(false, true, big_card), 3072);
+        }
+        assert_eq!(window_mapped_default(false, false, true), 4096);
+        assert_eq!(window_mapped_default(false, false, false), 0);
+    }
+
+    #[test]
+    fn an_explicit_percent_caps_the_card_use() {
+        const G: u64 = 1 << 30;
+        assert!(window_mapped_fits_percent(Some([8 * G, 6 * G, 0, 0]), G, 90));
+        assert!(!window_mapped_fits_percent(Some([8 * G, 7 * G, 0, 0]), G, 80));
+        assert!(window_mapped_fits_percent(None, G, 50));
+    }
+}
+
+/// Mapped windows ([`window_mapped_most`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
 /// writes to them (each makes the CPU read the copy over the bus).
 pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -405,11 +528,18 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = window_mapped_most();
+    if most == 0 {
+        return None;
+    }
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let room = match window_mapped_percent_explicit() {
+        Some(pct) => window_mapped_fits_percent(host.video_memory(), size, pct),
+        None => crate::cardmem::may_place(size),
+    };
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1469,6 +1599,12 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Copies placed in a pool of card memory the CPU maps
+/// ([`Shadow::rebar_copy`]): how many, the bytes of title memory they show,
+/// and (since the start) the bytes shaders were declared to write in them,
+/// which stay in title memory with nothing copied back.
+pub(crate) static REBAR_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn uploaded_copies() -> [u64; 2] {
@@ -1484,14 +1620,21 @@ impl Drop for Shadow {
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         let window = self.window;
-        if self.mapped {
+        if self.mapped && window {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
+        } else if self.mapped {
+            // A write-combined buffer's (`wc_bar`), counted with card copies.
+            CARD_BYTES[0].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            WC_BAR[1].fetch_sub(1, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
+        } else if self.rebar.is_some() {
+            REBAR_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+            REBAR_LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -1502,7 +1645,7 @@ impl Drop for Shadow {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             }
-        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
+        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < card_least() {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
@@ -1934,6 +2077,11 @@ impl Shadow {
             }
             return first;
         }
+        // A pool of card memory the CPU maps (`crate::rebar_pool`): the
+        // title's memory itself, nothing to note.
+        if self.rebar.is_some() {
+            return first;
+        }
         #[cfg(feature = "diagnostics")]
         crate::regions::kept(address as usize, len as usize);
         #[cfg(not(feature = "diagnostics"))]
@@ -2004,6 +2152,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            rebar: None,
         }
     }
 
@@ -2100,7 +2249,54 @@ impl Shadow {
     /// ([`Shadow::fed_copy`]): they have that shape, but title memory holds
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
-        self.owned && self.uploaded.is_none() && !self.fed
+        self.owned && self.uploaded.is_none() && !self.fed && self.rebar.is_none()
+    }
+
+    /// The copy of title memory `[start, start + len)` lying wholly in a
+    /// pool of card memory the CPU maps (`crate::rebar_pool`,
+    /// `DARPER_REBAR_POOLS=1`): a buffer placed in the pool's heap from the
+    /// 64 KiB line at or below `start` to the line at or past the end, so
+    /// the copy starts at that line (a heap places buffers on 64 KiB) and
+    /// [`Shadow::offset`] stays the buffer's own. Shaped as
+    /// [`Shadow::owned_copy`]'s, so that everything that binds, views or
+    /// keeps a copy works on it unchanged: nothing refreshes it, guards it,
+    /// compares it or copies it back. Unlike memory the GPU owns, title
+    /// memory holds its bytes ([`Shadow::owned`] is false): they are the
+    /// same bytes. `None` if the pool is gone or the host made no buffer
+    /// (the caller makes a copy as before).
+    fn rebar_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        const LINE: u64 = 1 << 16;
+        let at = start & !(LINE - 1);
+        let end = (start + len.max(1)).next_multiple_of(LINE);
+        let (buffer, ticket) = crate::rebar_pool::place(at as usize, end as usize)?;
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, placed in the ReBAR pool"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, at, start + len - at);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.owned = true;
+        shadow.rebar = Some(ticket);
+        REBAR_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        REBAR_LIVE[1].fetch_add(shadow.len, Ordering::Relaxed);
+        Some(shadow)
+    }
+
+    /// Whether this copy is placed in a pool of card memory the CPU maps
+    /// that the title has freed since (`crate::rebar_pool`): its buffer
+    /// still holds the old pool's heap, but the title's memory there is no
+    /// longer that heap. Such a copy is made anew when asked for (counted).
+    pub(crate) fn rebar_stale(&self) -> bool {
+        self.rebar.as_ref().is_some_and(crate::rebar_pool::Ticket::stale)
+    }
+
+    /// [`Shadow::rebar_stale`], counted as a race caught (`crate::rebar_pool`).
+    fn rebar_stale_counted(&self) -> bool {
+        let stale = self.rebar_stale();
+        if stale && let Some(ticket) = &self.rebar {
+            crate::rebar_pool::stale_use(self.start, self.len, ticket.generation());
+        }
+        stale
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
@@ -2268,6 +2464,14 @@ impl Shadow {
             list.hold_copy(self);
             return;
         }
+        // Placed in a pool of card memory the CPU maps (`crate::rebar_pool`):
+        // what shaders write is in title memory itself, nothing to bring
+        // back. The list holds the copy (and with it the placement).
+        if self.rebar.is_some() {
+            list.hold_copy(self);
+            REBAR_LIVE[2].fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
@@ -2291,6 +2495,14 @@ impl Shadow {
             crate::regions::unbacked(address as usize, len as usize);
             return;
         }
+        // Darper's skip of big copy-backs (`crate::wcnoback`): a big buffer
+        // of the write-combined heap in the card's memory keeps what shaders
+        // write there; nothing is declared to bring back.
+        if crate::wcnoback::leaves(self.card.is_some() && !self.window, self.start, self.len) {
+            list.hold_copy(self);
+            crate::wcnoback::left(len);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -2304,7 +2516,7 @@ impl Shadow {
     /// copy would write over them).
     ///
     /// Five runs: these ranges were declared with `writing`, and in
-    /// windows mapped in the card's memory ([`WINDOW_MAPPED_MOST`]) its
+    /// windows mapped in the card's memory ([`window_mapped_most`]) its
     /// snapshot read them over the bus, write-combined:
     /// under 1 MB a frame took the snapshots from 2.3 ms (a run that had no
     /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
@@ -2333,6 +2545,14 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.owned {
+            return;
+        }
+        // A write-combined buffer's single copy in card memory the CPU maps
+        // (`DARPER_WC_BAR`): what shaders write stays there, with no
+        // snapshot, compare or copy-back, as for memory the GPU owns
+        // ([`wc_bar`]).
+        if self.mapped && !self.window {
+            WC_BAR[2].fetch_add(len as u64, Ordering::Relaxed);
             return;
         }
         if self.mapped {
@@ -3389,6 +3609,8 @@ impl Shadow {
             "uploaded"
         } else if self.fed {
             "fed"
+        } else if self.rebar.is_some() {
+            "rebar pool"
         } else if self.owned {
             "owned"
         } else if self.card.is_some() {
@@ -3416,6 +3638,9 @@ struct Entry {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// Shaders may write it (the resource allows unordered access), for
+    /// `DARPER_WC_BAR=3` ([`wc_bar`]).
+    allow_uav: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -3580,9 +3805,9 @@ pub(crate) enum Registered {
 /// creation of a buffer object of `crate::bufobj` this registration is the
 /// object's, and other title buffers still registered over its bytes are
 /// let go the same way.
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+pub(crate) fn register(resource: usize, start: u64, len: u64, allow_uav: bool) {
     let class = crate::wcheap::registering(start as usize, len as usize);
-    insert(resource, start, len, class);
+    insert(resource, start, len, class, allow_uav);
 }
 
 /// The buffer object `object` (`crate::bufobj`), which no resource of the
@@ -3590,7 +3815,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// count x stride, under no resource (key 0).
 pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
     let (start, len) = (object.start as u64, object.len as u64);
-    insert(0, start, len, Registered::Uploaded(object));
+    insert(0, start, len, Registered::Uploaded(object), false);
 }
 
 /// Whether a registered title buffer shares a byte with `[start, start +
@@ -3600,7 +3825,7 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
 }
 
-fn insert(resource: usize, start: u64, len: u64, class: Registered) {
+fn insert(resource: usize, start: u64, len: u64, class: Registered, allow_uav: bool) {
     let end = start + len;
     let take = match class {
         Registered::Taken(data) => Some(data),
@@ -3650,7 +3875,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object, allow_uav }) {
             told = told.max(old.end);
         }
         // The buffer answers for its range from now on (and the one it
@@ -4413,7 +4638,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < card_least() {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -4437,6 +4662,14 @@ enum Plan {
     /// fed heap's copy, which the heap's title buffer `[.0, .1)` is made
     /// and filled as if it is not yet ([`fed_for`]).
     Fed(u64, u64),
+    /// Title memory wholly in a pool of card memory the CPU maps
+    /// (`DARPER_REBAR_POOLS=1`): a buffer placed in it
+    /// ([`Shadow::rebar_copy`]), else as [`Plan::Mirrored`].
+    Rebar,
+    /// A buffer in the title's write-combined heap with `DARPER_WC_BAR`:
+    /// one copy in card memory the CPU maps ([`wc_bar_copy`]), else as
+    /// [`Plan::Mirrored`].
+    WcBar,
     /// Any other title memory: a copy of its own ([`mirrored`]).
     Mirrored,
 }
@@ -4507,7 +4740,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 return missed(map, address, end, len);
             };
             let entry = &map[&key];
-            if let Some(shadow) = &entry.shadow {
+            // A copy placed in a pool the title freed since
+            // (`crate::rebar_pool`): made anew below, as for a buffer
+            // object's copy that left its class.
+            if let Some(shadow) = entry.shadow.as_ref().filter(|s| !s.rebar_stale_counted()) {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
@@ -4555,6 +4791,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     let (from, to) = heap.unwrap_or((key.0, key.0 + bytes));
                     Plan::Fed(from, to)
                 }
+                _ if crate::rebar_pool::contains(key.0, bytes.max(1)) => Plan::Rebar,
+                _ if wc_bar(bytes, entry.allow_uav) && crate::regions::in_wc_heap(key.0 as usize, bytes as usize) => Plan::WcBar,
                 _ => Plan::Mirrored,
             };
             (key, Seen::of(entry), plan)
@@ -4566,6 +4804,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
+                None => Arc::new(mirrored(key.0, bytes)?),
+            },
+            Plan::Rebar => match Shadow::rebar_copy(key.0, bytes, false) {
+                Some(copy) => Arc::new(copy),
+                None => Arc::new(mirrored(key.0, bytes)?),
+            },
+            Plan::WcBar => match wc_bar_copy(key.0, bytes) {
+                Some(copy) => Arc::new(copy),
                 None => Arc::new(mirrored(key.0, bytes)?),
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
@@ -4587,7 +4833,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             // An uploaded copy of a buffer object that left its class is
             // replaced; any other copy another thread stored is the answer.
-            let stale = !seen.in_class && entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some());
+            let stale = (!seen.in_class && entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some()))
+                || entry.shadow.as_ref().is_some_and(|s| s.rebar_stale());
             if !stale && let Some(shadow) = &entry.shadow {
                 let shadow = shadow.clone();
                 drop(map);
@@ -4699,6 +4946,115 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     filled
 }
 
+/// `DARPER_WC_BAR` (Darper's ReBAR stage 2; off by default): whether a title
+/// buffer in the title's write-combined heap gets one copy, in card memory
+/// the CPU maps (`GPU_UPLOAD`: a resizable BAR), in place of a copy in the
+/// PC's memory (with its card side for a big one).
+///
+/// Refreshes write title memory into the mapping through the bus; shaders
+/// read and write the card's memory; there is no CPU's side, nothing sent,
+/// no hashes and no compare, and what shaders write stays there
+/// ([`Shadow::writing`]): the CPU reading the mapping would cross the bus a
+/// few bytes at a time. A refresh writes whole pages, so a page the title
+/// writes takes back what shaders wrote in it.
+///
+/// - `1`: buffers of the cutoff or more ([`wc_bar_cutoff`]).
+/// - `2`: every such buffer.
+/// - `3` / `smart`: buffers shaders may not write, whatever their size, and
+///   the others from the cutoff on, so that small ones shaders write keep
+///   their copy-back.
+///
+/// Made only while the card has room by the layer's budget
+/// (`crate::cardmem::may_place`), within the card copies' bytes
+/// ([`CARD_MOST`]); else the copy is made as before.
+fn wc_bar_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        let mode = std::env::var("DARPER_WC_BAR").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && v != "0");
+        if let Some(mode) = &mode {
+            tracing::info!(mode, cutoff = ?wc_bar_cutoff(), "write-combined buffers' copies in card memory the CPU maps (DARPER_WC_BAR)");
+        }
+        mode
+    })
+    .as_deref()
+}
+
+/// The size from which `DARPER_WC_BAR` 1 and 3 place a buffer that shaders
+/// may write: Darper's `DARPER_WC_NO_BACK` cutoff, as Darper's launcher sets
+/// it (on, `DARPER_WC_NO_BACK_MIN_KB=1024`); `DARPER_WC_NO_BACK=0` gives
+/// none, `DARPER_WC_NO_BACK_MIN_BYTES` or `_MIN_KB` another size.
+fn wc_bar_cutoff() -> Option<u64> {
+    crate::wcnoback::cutoff()
+}
+
+fn wc_bar(len: u64, allow_uav: bool) -> bool {
+    wc_bar_mode().is_some() && wc_bar_allowed(wc_bar_mode(), wc_bar_cutoff(), len, allow_uav)
+}
+
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64, allow_uav: bool) -> bool {
+    match mode {
+        Some("1") => cutoff.is_some_and(|min| len >= min),
+        Some("2") => true,
+        Some("3") | Some("smart") => !allow_uav || cutoff.is_some_and(|min| len >= min),
+        _ => false,
+    }
+}
+
+/// `DARPER_WC_BAR`'s copies: made, alive, and bytes shaders were declared
+/// to write in them that stayed on the card (since the start).
+pub(crate) static WC_BAR: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The single copy of the write-combined title buffer `[start, start +
+/// len)` in card memory the CPU maps ([`wc_bar`]), if there is room and
+/// such memory.
+fn wc_bar_copy(start: u64, len: u64) -> Option<Shadow> {
+    let size = len.next_multiple_of(1 << 16);
+    if size >= 1 << 30 {
+        return None;
+    }
+    let host = host()?;
+    if !crate::cardmem::may_place(size) {
+        return None;
+    }
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > CARD_MOST {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let Some((buffer, data)) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true) else {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} mapped on the card"));
+    tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a write-combined buffer's is in card memory the CPU maps");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.mapped = true;
+    WC_BAR[0].fetch_add(1, Ordering::Relaxed);
+    WC_BAR[1].fetch_add(1, Ordering::Relaxed);
+    Some(shadow)
+}
+
+#[cfg(test)]
+mod wc_bar_tests {
+    use super::wc_bar_allowed;
+
+    #[test]
+    fn each_mode_places_what_darper_placed() {
+        let min = 1 << 20;
+        assert!(!wc_bar_allowed(None, Some(min), min, true));
+        assert!(!wc_bar_allowed(Some("1"), None, min, true));
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1, true));
+        assert!(wc_bar_allowed(Some("1"), Some(min), min, true));
+        assert!(wc_bar_allowed(Some("1"), Some(0), 4, true));
+        assert!(wc_bar_allowed(Some("2"), None, 4, true));
+        assert!(wc_bar_allowed(Some("3"), Some(min), 4, false));
+        assert!(!wc_bar_allowed(Some("3"), Some(min), 4, true));
+        assert!(wc_bar_allowed(Some("smart"), Some(min), min, true));
+        assert!(wc_bar_allowed(Some("smart"), None, 4, false));
+    }
+}
+
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
@@ -4732,7 +5088,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
+    if card.is_none() && size < card_least() {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
@@ -4861,6 +5217,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // A window placed in a pool the title freed since (`crate::rebar_pool`):
+    // let go (the lists holding it keep it), and made anew below.
+    if map.get(&(start, len)).is_some_and(|s| s.rebar_stale_counted())
+        && let Some(old) = map.remove(&(start, len))
+    {
+        crate::host::retire(old);
+    }
     if let Some(shadow) = map.get(&(start, len)) {
         // Every ask is checked here as when a window is made: a buffer
         // taken since the window was made may lie in its reach (an ask
@@ -4915,7 +5278,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             );
         }
     }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    // Wholly in a pool of card memory the CPU maps (`DARPER_REBAR_POOLS=1`):
+    // placed there, the title's own bytes, kept for the run as memory the
+    // GPU owns is (nothing to refresh, so nothing to let go when idle).
+    if crate::rebar_pool::contains(start, len)
+        && let Some(placed) = Shadow::rebar_copy(start, len, true)
+    {
+        let shadow = Arc::new(placed);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        crate::descriptor::stage::changed(start, start + len);
+        return Some(shadow);
+    }
+    // Mapped in the card's memory, with room (`window_mapped_most`).
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
@@ -4979,6 +5354,18 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `DARPER_CARD_BUFFERS_MIN_KB` moves the least size of a card copy;
+    /// unset, 0 or not a number keeps the base's 1 MiB.
+    #[test]
+    fn card_copies_start_at_the_asked_kib() {
+        assert_eq!(card_least_of(None), 1 << 20);
+        assert_eq!(card_least_of(Some("")), 1 << 20);
+        assert_eq!(card_least_of(Some("0")), 1 << 20);
+        assert_eq!(card_least_of(Some("lots")), 1 << 20);
+        assert_eq!(card_least_of(Some("64")), 64 << 10);
+        assert_eq!(card_least_of(Some(" 1024 ")), 1 << 20);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

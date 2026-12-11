@@ -124,6 +124,77 @@ const FATAL: [i32; 6] = [
     EXCEPTION_BREAKPOINT,
 ];
 
+/// `DARPER_SKIP_TITLE_ASSERTS=1` (F1 > Advanced > Step over game checks; off, a
+/// trial): a title's own `int3` that its code goes on after (the next byte an
+/// instruction, not `int3` padding) is stepped over instead of ending the
+/// process. Titles assert with `int3` and carry on when a debugger continues
+/// them: a failed check, then a jump back, a retry or a return. Seen ending
+/// starts in Darper: +0x1330a44 (a movie stream's check), +0x31f50 (a memory
+/// pool's "no room", then a wait and a retry), +0x1dac734 (a data item's
+/// check, then a return). Each site is logged once. A check that failed may
+/// still end the run later.
+fn skip_title_asserts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| skip_title_asserts_from(std::env::var_os("DARPER_SKIP_TITLE_ASSERTS").as_deref()))
+}
+
+/// [`skip_title_asserts`] for the variable's value: on only for `1`.
+fn skip_title_asserts_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Whether the byte after a title's `int3` is code it goes on with (see
+/// [`skip_title_asserts`]): not another `int3` (padding between functions).
+fn goes_on_after(next: u8) -> bool {
+    next != 0xcc
+}
+
+/// `buf.len()` bytes of this process from `at`, through the kernel, which
+/// refuses a page that cannot be read instead of faulting: whether all of
+/// them were read.
+fn read_memory(at: u64, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: a read into our own buffer of its length; the kernel checks
+    // the source.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) } != 0;
+    ok && read == buf.len()
+}
+
+/// Steps over a title's assert `int3` with [`skip_title_asserts`] on: only
+/// an `int3` in the title's image whose next byte is code.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
+    if !skip_title_asserts() {
+        return false;
+    }
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let mut code = [0u8; 2];
+    if !read_memory(at as u64, &mut code) || code[0] != 0xcc || !goes_on_after(code[1]) {
+        return false;
+    }
+    let Some(site) = module_of(at) else { return false };
+    if !site.starts_with("darper-image-") {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&at) {
+        seen.push(at);
+        tracing::warn!(site, "a title assert (int3) was stepped over (DARPER_SKIP_TITLE_ASSERTS=1)");
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
@@ -367,6 +438,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    if unsafe { skip_title_assert(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
@@ -996,6 +1071,29 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Title asserts are stepped over only with `DARPER_SKIP_TITLE_ASSERTS=1`,
+    /// and never at `int3` padding.
+    #[test]
+    fn title_asserts_are_stepped_over_only_when_asked() {
+        assert!(!skip_title_asserts_from(None));
+        assert!(!skip_title_asserts_from(Some("0".as_ref())));
+        assert!(!skip_title_asserts_from(Some("".as_ref())));
+        assert!(skip_title_asserts_from(Some("1".as_ref())));
+        assert!(goes_on_after(0x48));
+        assert!(!goes_on_after(0xcc));
+    }
+
+    /// The kernel read of our own memory reads it, and refuses an address
+    /// that is not mapped instead of faulting.
+    #[test]
+    fn read_memory_reads_ours_and_refuses_nothing_mapped() {
+        let bytes = [0xccu8, 0x48];
+        let mut got = [0u8; 2];
+        assert!(read_memory(bytes.as_ptr() as u64, &mut got));
+        assert_eq!(got, bytes);
+        assert!(!read_memory(0x10, &mut got));
+    }
 
     #[repr(C, align(8))]
     struct ThrowStorage([u8; 128]);

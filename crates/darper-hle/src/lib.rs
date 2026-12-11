@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod awake;
 pub mod firstperson;
 mod host;
 pub mod mousehook;
@@ -35,11 +36,14 @@ pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod rig;
 pub mod runtime;
+pub mod save_share;
 pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+mod zip;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

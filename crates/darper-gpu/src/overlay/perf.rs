@@ -63,9 +63,16 @@ pub fn size() -> Size {
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static F9_RESERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Darper mouse layout uses F9 for cursor capture.
+pub fn reserve_f9(reserved: bool) {
+    F9_RESERVED.store(reserved, Ordering::Relaxed);
+}
+
 /// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
 pub fn key(held: bool) {
-    if HELD.swap(held, Ordering::AcqRel) != held && held {
+    if HELD.swap(held, Ordering::AcqRel) != held && held && !F9_RESERVED.load(Ordering::Relaxed) {
         toggle();
     }
 }
@@ -93,6 +100,19 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        // SAFETY: as above.
+        stats_key(unsafe { GetAsyncKeyState(0x72) } as u16 & 0x8000 != 0);
+    }
+}
+
+/// Whether F3 is held, as last seen.
+static STATS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// F3, Darper's stats key, seen held or not: a press shows the full
+/// (medium) panel, or hides it when any size is shown.
+pub fn stats_key(held: bool) {
+    if STATS_HELD.swap(held, Ordering::AcqRel) != held && held {
+        set_size(if size() == Size::Off { Size::Medium } else { Size::Off });
     }
 }
 
@@ -139,7 +159,7 @@ fn session(t: u32) -> u32 {
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
-        let n = crate::slfg::shown_per_frame();
+        let n = crate::slfg::shown_per_frame().max(crate::slfg::asked_per_frame());
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
     }
     match crate::dlssfg::running() {
@@ -177,7 +197,17 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
+/// The card's busy share of the last second, in percent (none while it is not known).
+pub(super) fn busy_percent() -> Option<f64> {
+    let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    busy.is_finite().then_some(f64::from(busy))
+}
+
 pub(crate) use sampler::frame;
+
+/// The swap chain's size as the overlay last drew on it (width << 32 |
+/// height), for the panel's output row.
+pub(crate) static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -217,9 +247,71 @@ mod sampler {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
+    use super::super::dfont::{Rgb, theme};
+    use super::super::dstats::{self, Piece, StatRow, Unit, detail, largest_first, metric};
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use crate::submitzones::{PLACES, SLOTS, Place as Stage, spent_now};
+    use super::{BUSY, COPIED, OUTPUT, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+
+    /// The per-phase bar's parts (Darper's SUBMIT bar, with a part for each
+    /// stage and place the base times, `crate::submitzones::Place`, in its
+    /// order): label and colour.
+    const PHASES: [(&str, [u8; 3]); PLACES] = [
+        ("perf.phase.lock", [255, 120, 110]),
+        ("perf.phase.plan", [120, 230, 180]),
+        ("perf.phase.blocked", [255, 160, 90]),
+        ("perf.phase.sweep", [150, 200, 120]),
+        ("perf.phase.begin", [110, 200, 150]),
+        ("perf.phase.write_watch", [255, 190, 70]),
+        ("perf.phase.steps", [80, 214, 230]),
+        ("perf.phase.preludes", [100, 180, 230]),
+        ("perf.phase.flush", [120, 160, 240]),
+        ("perf.phase.snapshots", [140, 210, 235]),
+        ("perf.phase.pieces_send", [190, 150, 255]),
+        ("perf.phase.texture_send", [210, 130, 250]),
+        ("perf.phase.small_send", [230, 160, 240]),
+        ("perf.phase.card_copies", [244, 124, 206]),
+        ("perf.phase.execute", [170, 155, 255]),
+        ("perf.phase.after", [160, 240, 205]),
+        ("perf.phase.sync", [255, 98, 124]),
+        ("perf.phase.title_queue", [255, 140, 70]),
+        ("perf.phase.join", [200, 120, 255]),
+        ("perf.phase.flights", [180, 100, 230]),
+        ("perf.phase.landings", [255, 230, 100]),
+        ("perf.phase.release", [230, 210, 120]),
+        ("perf.phase.present", [86, 156, 255]),
+        ("perf.phase.signal", [168, 196, 92]),
+        ("perf.phase.wait", [204, 164, 126]),
+        ("perf.phase.frame_wait", [136, 140, 150]),
+    ];
+    /// The frame bar's short names of the parts of [`PHASES`], in its order, as Darper's
+    /// SUBMIT bar names its parts.
+    const SHORT: [&str; PLACES] = [
+        "LCK", "PLN", "SET", "SWP", "BEG", "WW", "STP", "PRE", "FLS", "SNP", "PCS", "TXS", "SML", "CPY", "EXE", "AFT", "SYN",
+        "TQ", "JON", "FLT", "LND", "REL", "PRS", "SIG", "QW", "FW",
+    ];
+    /// The rest of the frame on its thread: the title's own work (its game
+    /// and render code, and our recording of its lists inside its calls).
+    const OUTSIDE: [u8; 3] = [84, 92, 110];
+    /// How much of each new sample the bar takes; the rest is what it
+    /// showed, so that one slow frame does not throw it about.
+    const SMOOTH: f32 = 0.25;
+    /// The bar's mark: a frame at 30 fps.
+    const MARK_MS: f32 = 1000.0 / 30.0;
+    /// Bars of each history graph (FPS, CPU, RAM, VRAM): one a refresh, as Darper's.
+    const HISTORY: usize = dstats::HISTORY;
+    /// The frame bar's parts under this many microseconds are joined into one (Darper's).
+    const TIME_LEAST: u64 = 500;
+    /// The card's memory bar's parts under this many bytes are joined into one (Darper's).
+    const PIECE_LEAST: u64 = 100 << 20;
+    /// The phases of one sample: the frame's thread's, per frame, and the
+    /// other threads' submit work per frame.
+    #[derive(Clone, Copy)]
+    struct Phases {
+        frame: [f32; PLACES],
+        others: f32,
+    }
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -231,7 +323,7 @@ mod sampler {
         usize::from(columns) * 4
     }
     /// How often the panel is made anew.
-    const REFRESH: Duration = Duration::from_millis(250);
+    const REFRESH: Duration = Duration::from_millis(500);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
@@ -254,6 +346,21 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// `crate::submitzones::SPENT` at the last refresh, the frames and
+        /// their milliseconds since, and the per-phase bar, smoothed.
+        spent: [[u64; PLACES]; SLOTS],
+        frames_since: u32,
+        ms_since: f32,
+        phases: Option<Phases>,
+        /// For the next check line ([`Sampler::check`]).
+        checked: Instant,
+        /// The CPU times and card clock at the last reading ([`Pc`]), the
+        /// readings, and the history graphs (fractions, oldest first).
+        cpu_then: Option<(Instant, (u64, u64, u64), [u64; 2], u64, u64)>,
+        pc: Pc,
+        graphs: [VecDeque<f32>; dstats::GRAPHS],
+        /// The panel's own cost: microseconds a frame, smoothed.
+        cost_us: f32,
         /// The widest the panel was made while it shows: it does not
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
@@ -294,6 +401,15 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                spent: spent_now(),
+                frames_since: 0,
+                ms_since: 0.0,
+                phases: None,
+                checked: now,
+                cpu_then: None,
+                pc: Pc::default(),
+                graphs: std::array::from_fn(|_| VecDeque::new()),
+                cost_us: 0.0,
                 columns: COLUMNS,
             });
         }
@@ -306,6 +422,8 @@ mod sampler {
             }
             s.minute.push_back(ms);
             s.minute_ms += ms;
+            s.frames_since += 1;
+            s.ms_since += ms;
             while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
                 s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
@@ -315,13 +433,26 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        s.sample_phases();
+        s.sample_pc(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
-        s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        // Darper's panel, painted; the base's text panel if it cannot be.
+        let (rows, graphs, below) = s.darper_panel();
+        let height = (OUTPUT.load(Ordering::Relaxed) as u32).max(720);
+        match dstats::paint(&rows, graphs.as_deref(), &below, height) {
+            Some(picture) => super::super::show_painted_in_corner(std::sync::Arc::new(move |_, _| Some(picture.clone()))),
+            None => {
+                let panel = s.panel().fit(s.columns);
+                s.columns = panel.columns;
+                super::super::show_in_corner(panel);
+            }
+        }
+        // The panel's own cost a frame: what making it took, over the frames of a refresh.
+        let cost = now.elapsed().as_secs_f32() * 1e6 / (REFRESH.as_secs_f32() * 1000.0 / s.times.back().copied().unwrap_or(16.7).max(1.0));
+        s.cost_us += SMOOTH * (cost - s.cost_us);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -442,6 +573,480 @@ mod sampler {
     }
 
     impl Sampler {
+        /// The per-phase bar's new sample: the thread that presents is the
+        /// frame's (the most time in the title's present, else the most of
+        /// all), its places and stages per frame; the other threads' time
+        /// beside it. Smoothed.
+        fn sample_phases(&mut self) {
+            let now = spent_now();
+            if self.frames_since > 0 {
+                let frames = self.frames_since as f32;
+                let delta: [[u64; PLACES]; SLOTS] =
+                    std::array::from_fn(|t| std::array::from_fn(|p| now[t][p].saturating_sub(self.spent[t][p])));
+                let total = |t: usize| delta[t].iter().sum::<u64>();
+                let present = Stage::Present as usize;
+                let frame = (0..SLOTS)
+                    .filter(|&t| delta[t][present] > 0)
+                    .max_by_key(|&t| delta[t][present])
+                    .or_else(|| (0..SLOTS).max_by_key(|&t| total(t)))
+                    .unwrap_or(0);
+                let fresh = Phases {
+                    frame: std::array::from_fn(|p| delta[frame][p] as f32 / 1e6 / frames),
+                    others: (0..SLOTS).filter(|&t| t != frame).map(total).sum::<u64>() as f32 / 1e6 / frames,
+                };
+                self.phases = Some(match self.phases {
+                    Some(old) => Phases {
+                        frame: std::array::from_fn(|p| old.frame[p] + SMOOTH * (fresh.frame[p] - old.frame[p])),
+                        others: old.others + SMOOTH * (fresh.others - old.others),
+                    },
+                    None => fresh,
+                });
+                self.check(fresh, self.ms_since / frames);
+            }
+            self.spent = now;
+            self.frames_since = 0;
+            self.ms_since = 0.0;
+        }
+
+        /// Every ten seconds while the panel shows, a line in the log that
+        /// checks the bar: the frame's time against its phases and the
+        /// rest (the title's own work), unsmoothed.
+        fn check(&mut self, p: Phases, frame_ms: f32) {
+            if self.checked.elapsed() < Duration::from_secs(10) {
+                return;
+            }
+            self.checked = Instant::now();
+            let ours: f32 = p.frame.iter().sum();
+            let mut parts: Vec<(usize, f32)> = p.frame.iter().copied().enumerate().filter(|&(_, ms)| ms >= 0.05).collect();
+            parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let parts: Vec<String> =
+                parts.iter().map(|&(i, ms)| format!("{} {ms:.2}", PHASES[i].0.trim_start_matches("perf.phase."))).collect();
+            tracing::info!(
+                "F3 phases: frame {frame_ms:.2} ms = our calls {ours:.2} ms + the title's own work {:.2} ms (over by {:.2}); \
+                 other threads' submit work {:.2} ms; {}",
+                (frame_ms - ours).max(0.0),
+                (ours - frame_ms).max(0.0),
+                p.others,
+                parts.join(", ")
+            );
+        }
+
+        /// The per-phase bar: the frame's thread's phases and the rest of
+        /// its frame (the title's own work) stacked on a scale of at least
+        /// [`MARK_MS`] with a mark there, so that the parts add up to the
+        /// frame time; then a row for each part of 0.1 ms or more, and the
+        /// other threads' submit work.
+        fn phase_rows(&self, rows: &mut Vec<Row>, frame_ms: f32) {
+            let Some(p) = self.phases else { return };
+            let ours: f32 = p.frame.iter().sum();
+            let outside = (frame_ms - ours).max(0.0);
+            rows.push(line(darper_core::i18n::text("perf.submit"), format!("{:.1} / {frame_ms:.1} ms", ours), Tone::Value));
+            let scale = MARK_MS.max(frame_ms).max(ours).max(0.001);
+            let share = |ms: f32| ((ms / scale).clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+            let parts = PHASES.iter().zip(p.frame).map(|(&(_, c), ms)| (share(ms), c)).chain([(share(outside), OUTSIDE)]).collect();
+            rows.push(Row { band: Band::Meter { parts, mark: Some(share(MARK_MS)), thick: 4 }, spans: Vec::new() });
+            let mut shown: Vec<(&str, [u8; 3], f32)> =
+                PHASES.iter().zip(p.frame).filter(|&(_, ms)| ms >= 0.1).map(|(&(k, c), ms)| (k, c, ms)).collect();
+            shown.sort_by(|a, b| b.2.total_cmp(&a.2));
+            shown.push(("perf.phase.outside", OUTSIDE, outside));
+            for (key, c, ms) in shown {
+                let tone = if c == OUTSIDE { Tone::Dim } else { Tone::Rgb(c) };
+                rows.push(Row { band: Band::Plain, spans: vec![span(0, darper_core::i18n::text(key), tone), right(format!("{ms:.1} ms"), Tone::Text)] });
+            }
+            rows.push(line(darper_core::i18n::text("perf.phase.other_threads"), format!("{:.1} ms", p.others), Tone::Dim));
+        }
+
+        /// The CPU's and memory's readings (Darper's panel), every half
+        /// second, and a bar of each history graph.
+        fn sample_pc(&mut self, now: Instant) {
+            let cpu = cpu_times();
+            let clock = [
+                crate::host::CARD_CLOCK_TOTAL[0].load(Ordering::Relaxed),
+                crate::host::CARD_CLOCK_TOTAL[1].load(Ordering::Relaxed),
+            ];
+            let (draws, dropped) = (crate::draw::drawn(), crate::draw::dropped_now());
+            match self.cpu_then {
+                Some((then, before, clock_then, draws_then, dropped_then)) if now.duration_since(then) >= Duration::from_millis(500) => {
+                    let seconds = now.duration_since(then).as_secs_f64();
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+                    let (game, pc) = cpu_percent(before, cpu, seconds, cores);
+                    let (free, total, commit_left) = crate::host::specs::pc_memory();
+                    let frames = (self.presents_per_second() * seconds).max(1.0);
+                    let per = |a: u64, b: u64| a.saturating_sub(b) as f64 / frames;
+                    self.pc = Pc {
+                        cpu_game: game,
+                        cpu_pc: pc,
+                        free,
+                        total,
+                        commit_left,
+                        idle_ms: per(clock[0], clock_then[0]) / 1e3,
+                        gpu_wait_ms: per(clock[1], clock_then[1]) / 1e3,
+                        draws: per(draws, draws_then),
+                        dropped: per(dropped, dropped_then),
+                        read: true,
+                    };
+                    self.cpu_then = Some((now, cpu, clock, draws, dropped));
+                }
+                Some(_) => {}
+                None => self.cpu_then = Some((now, cpu, clock, draws, dropped)),
+            }
+            let vram = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| g[0]);
+            let fps = self.presents_per_second() as f32;
+            let samples = [
+                fps / 60.0,
+                (self.pc.cpu_game / 100.0) as f32,
+                if self.pc.total > 0 { (1.0 - self.pc.free as f64 / self.pc.total as f64) as f32 } else { 0.0 },
+                vram.map_or(0.0, |g| if g[0] > 0 { g[1] as f32 / g[0] as f32 } else { 0.0 }),
+            ];
+            for (graph, v) in self.graphs.iter_mut().zip(samples) {
+                graph.push_back(v.clamp(0.0, 1.0));
+                while graph.len() > HISTORY {
+                    graph.pop_front();
+                }
+            }
+        }
+
+        /// Darper's panel (F3, `dstats`): its parts top to bottom with a line between two of
+        /// them, as Darper orders them, with the base's own figures in the part they belong
+        /// to; the history graphs; then the frame's time bar with a line for each of its parts
+        /// (every one, so that each millisecond of the frame is named), and the card's memory
+        /// bar with a line for each pool. Each part under its `DARPER_PANEL_*` switch (on but
+        /// the cost, as in Darper).
+        fn darper_panel(&self) -> (Vec<StatRow>, Option<Vec<Vec<f32>>>, Vec<StatRow>) {
+            let t = darper_core::i18n::text;
+            let part = |name: &str, default: bool| match std::env::var(format!("DARPER_PANEL_{name}")).as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => default,
+            };
+            let small = |label: &str, value: String| StatRow::Metric { label: label.to_uppercase(), value, color: theme::MUTED, bold: false, small: true };
+            let rgb = |c: [u8; 3]| -> Rgb { (c[0], c[1], c[2]) };
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let frame_ms = if n > 0 { sum / n as f32 } else { 0.0 };
+            let fps = if n > 0 { n as f32 * 1000.0 / sum } else { 0.0 };
+            let mut groups: Vec<Vec<StatRow>> = Vec::new();
+            if part("FPS", true) {
+                let mut g = vec![
+                    StatRow::Metric { label: t("perf.fps").to_uppercase(), value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
+                    metric(t("perf.frame"), format!("{frame_ms:.1} MS"), theme::TEXT),
+                ];
+                match super::frame_lows(self.minute.iter().copied()) {
+                    Some([one, tenth, longest]) => {
+                        g.push(metric(t("perf.1pct_low"), format!("{:.1} FPS", 1000.0 / one.max(0.001)), theme::TEXT));
+                        g.push(metric(t("perf.01pct_low"), format!("{:.1} FPS", 1000.0 / tenth.max(0.001)), theme::TEXT));
+                        g.push(metric(t("perf.longest"), format!("{longest:.0} MS"), theme::MUTED));
+                    }
+                    None => g.push(metric(t("perf.longest"), "-".into(), theme::MUTED)),
+                }
+                groups.push(g);
+            }
+            if part("GAME", true) {
+                let console = match crate::console::current() {
+                    crate::console::Console::SeriesS => t("perf.console.series_s"),
+                    _ => t("perf.console.series_x"),
+                };
+                groups.push(vec![
+                    metric(t("perf.console"), console.to_uppercase(), theme::TEXT),
+                    metric(t("perf.build"), crate::host::build_name().to_uppercase().chars().take(28).collect(), theme::MUTED),
+                ]);
+            }
+            if part("PICTURE", true) {
+                let mut g = Vec::new();
+                let out = OUTPUT.load(Ordering::Relaxed);
+                let (w, h) = ((out >> 32) as u32, out as u32);
+                if w > 0 {
+                    if crate::dlss::answers() {
+                        let (sw, sh) = crate::dlss::render_size(w as i32, h as i32);
+                        g.push(metric(t("perf.scene"), format!("{sw}X{sh}"), theme::TEXT));
+                    }
+                    let hdr = if crate::hdr::hdr_active() { "  HDR" } else { "" };
+                    g.push(metric(t("perf.output"), format!("{w}X{h}{hdr}"), theme::TEXT));
+                }
+                let (upscaler, on) = match crate::dlss::upscaler() {
+                    crate::dlss::DLSS => ("DLSS".to_owned(), true),
+                    crate::dlss::FSR => ("FSR".to_owned(), true),
+                    crate::dlss::DITTO => ("DITTOSR".to_owned(), true),
+                    _ => (t("perf.upscaler.own").to_uppercase(), false),
+                };
+                g.push(metric(t("perf.upscaler"), upscaler, if on { theme::CYAN } else { theme::MUTED }));
+                let (each, _, _, _) = super::generation();
+                match crate::dlssfg::running() {
+                    Some(made) => {
+                        let times = crate::dlssfg::generated_each() + 1;
+                        let shown = if each > 1 { format!("  {:.0} FPS", fps * each as f32) } else { String::new() };
+                        g.push(StatRow::Metric {
+                            label: t("perf.frame_gen").to_uppercase(),
+                            value: format!("{} {times}X{shown}", made.name()).to_uppercase(),
+                            color: theme::MINT,
+                            bold: true,
+                            small: false,
+                        });
+                    }
+                    None => g.push(metric(t("perf.frame_gen"), t("perf.off").to_uppercase(), theme::MUTED)),
+                }
+                let (reflex, on) = match crate::reflex::mode_now() {
+                    2 => (t("perf.reflex.boost"), true),
+                    1 => (t("perf.on"), true),
+                    _ => (t("perf.off"), false),
+                };
+                g.push(metric(t("perf.reflex"), reflex.to_uppercase(), if on { theme::MINT } else { theme::MUTED }));
+                let rays = crate::bvh::hooked() && !crate::rt_mode::off();
+                g.push(StatRow::Metric {
+                    label: t("perf.ray_tracing").to_uppercase(),
+                    value: if rays { t("perf.ray_tracing.hardware") } else { t("perf.off") }.to_uppercase(),
+                    color: if rays { theme::PINK } else { theme::MUTED },
+                    bold: rays,
+                    small: false,
+                });
+                groups.push(g);
+            }
+            let pc = self.pc;
+            if part("GPU", true) {
+                let mut g = Vec::new();
+                if pc.read {
+                    if crate::host::card_clock_watched() {
+                        g.push(metric(t("perf.gpu_busy"), format!("{:.1} MS", (f64::from(frame_ms) - pc.idle_ms).max(0.0)), theme::TEXT));
+                    }
+                    g.push(metric(t("perf.gpu_wait"), format!("{:.1} MS", pc.gpu_wait_ms), theme::TEXT));
+                    g.push(metric(t("perf.draws"), format!("{:.0}", pc.draws), theme::TEXT));
+                    g.push(metric(t("perf.dropped"), format!("{:.0}", pc.dropped), if pc.dropped >= 1.0 { theme::CORAL } else { theme::MINT }));
+                }
+                // The base's own: the card's busy share and what was copied to it, from its
+                // frame line.
+                let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+                if !copied.is_nan() {
+                    let busy = if busy.is_nan() { "-".to_owned() } else { format!("{busy:.0}%") };
+                    g.push(small(t("perf.gpu"), format!("{busy}  {copied:.0} MB/FRAME")));
+                }
+                if !g.is_empty() {
+                    groups.push(g);
+                }
+            }
+            let groups_vram = crate::host::host().and_then(|h| h.video_memory_groups());
+            if part("MEMORY", true) {
+                let (working, _) = process_memory();
+                let mut g = vec![
+                    metric(t("perf.game_ram"), format!("{:.1} GB", gb(working)), theme::TEXT),
+                    small(t("perf.commit"), format!("{:.1} GB", gb(crate::host::private_bytes()))),
+                ];
+                if let Some(v) = groups_vram {
+                    let colour = if v[0][0] > 0 && v[0][1] as f64 > v[0][0] as f64 * 0.85 { theme::CORAL } else { theme::TEXT };
+                    let target = crate::cardmem::figures().map_or(v[0][0], |f| f.target());
+                    g.push(metric(t("perf.vram"), format!("{:.1}/{:.1}/{:.1} GB", gb(v[0][1]), gb(target), gb(v[0][0])), colour));
+                    g.push(small(t("perf.shared"), format!("{:.1}/{:.1} GB", gb(v[1][1]), gb(v[1][0]))));
+                }
+                groups.push(g);
+            }
+            if part("CPU", true) {
+                let mut g = Vec::new();
+                if pc.read {
+                    g.push(metric(t("perf.game_cpu"), format!("{:.0}%", pc.cpu_game), theme::TEXT));
+                    g.push(metric(t("perf.system_cpu"), format!("{:.0}%", pc.cpu_pc), theme::TEXT));
+                    let free = if pc.free < 3 << 30 { theme::AMBER } else { theme::TEXT };
+                    g.push(metric(t("perf.free_ram"), format!("{:.1}/{:.0} GB", gb(pc.free), gb(pc.total)), free));
+                    g.push(small(t("perf.commit_left"), format!("{:.1} GB", gb(pc.commit_left))));
+                }
+                // Shaders the processor is still making: while there are any, stutter and
+                // missing objects are the compiling, not the settings.
+                let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+                if waiting > 0 {
+                    let queued = waiting.saturating_sub(making);
+                    g.push(metric(t("perf.shaders"), darper_core::i18n::format("perf.compiling_detail", &[&making, &queued]).to_uppercase(), theme::AMBER));
+                } else {
+                    g.push(metric(t("perf.shaders"), t("perf.ready").to_uppercase(), theme::MUTED));
+                }
+                g.push(small(t("perf.pipelines"), format!("{}", made + loaded)));
+                groups.push(g);
+            }
+            if part("SPECS", true)
+                && let Some(host) = crate::host::host()
+            {
+                let lines = crate::host::specs::lines(host, 40);
+                if !lines.is_empty() {
+                    groups.push(lines.into_iter().map(StatRow::Line).collect());
+                }
+            }
+            if part("COST", false) {
+                groups.push(vec![small(t("perf.panel_cost"), darper_core::i18n::format("perf.cost_value", &[&format_args!("{:.0}", self.cost_us)]).to_uppercase())]);
+            }
+            let mut rows = Vec::new();
+            for g in groups {
+                if !rows.is_empty() {
+                    rows.push(StatRow::Divider);
+                }
+                rows.extend(g);
+            }
+            let graphs_on = part("GRAPHS", true);
+            let graphs = graphs_on.then(|| self.graphs.iter().map(|g| g.iter().copied().collect()).collect());
+            let mut below = Vec::new();
+            if graphs_on {
+                // The frame's time: the frame thread's phases and the title's own work, the
+                // bar up to 30 FPS and on past it on a red ground (Darper's SUBMIT bar), then
+                // a line for every part, largest first, and the other threads' submit work.
+                if let Some(p) = self.phases {
+                    let us = |ms: f32| (ms.max(0.0) * 1000.0).round() as u64;
+                    let ours: f32 = p.frame.iter().sum();
+                    let outside = (frame_ms - ours).max(0.0);
+                    let mut all: Vec<Piece> = PHASES
+                        .iter()
+                        .zip(SHORT)
+                        .zip(p.frame)
+                        .map(|((&(key, c), short), ms)| Piece { name: short.to_owned(), full: t(key).to_uppercase(), amount: us(ms), count: None, color: rgb(c) })
+                        .collect();
+                    all.push(Piece { name: "TTL".into(), full: t("perf.phase.outside").to_uppercase(), amount: us(outside), count: None, color: rgb(OUTSIDE) });
+                    let mark = us(MARK_MS);
+                    let whole = (mark * 3 / 2).max(us(frame_ms.max(ours)));
+                    below.push(StatRow::Bar {
+                        name: t("perf.bar.frame").to_uppercase(),
+                        pieces: largest_first(all.clone(), TIME_LEAST, &t("perf.smaller_parts").to_uppercase()),
+                        whole,
+                        mark,
+                        over: true,
+                    });
+                    below.push(StatRow::Metric {
+                        label: t("perf.submit").to_uppercase(),
+                        value: format!("{ours:.1} + {outside:.1} = {frame_ms:.1} MS"),
+                        color: theme::TEXT,
+                        bold: true,
+                        small: true,
+                    });
+                    let mut parts: Vec<&Piece> = all.iter().filter(|p| p.amount >= 50).collect();
+                    parts.sort_by(|a, b| b.amount.cmp(&a.amount));
+                    below.extend(parts.into_iter().map(|p| detail(p, Unit::Micros)));
+                    below.push(small(t("perf.phase.other_threads"), format!("{:.1} MS", p.others)));
+                }
+                // The card's memory by the layer's pools (the base's own), largest first, with
+                // what no pool names after them and a mark at the budget.
+                if let Some(v) = groups_vram {
+                    let (budget, used) = (v[0][0], v[0][1]);
+                    let a = crate::hostmem::now();
+                    let mut all: Vec<Piece> = a
+                        .largest(Place::Card)
+                        .into_iter()
+                        .map(|(pool, bytes)| {
+                            let name: String = pool.name().chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect::<String>().to_uppercase();
+                            Piece { name, full: pool.name().to_uppercase(), amount: bytes, count: None, color: rgb(colour(pool)) }
+                        })
+                        .collect();
+                    if a.free[Place::Card as usize] > 0 {
+                        all.push(Piece { name: "FRE".into(), full: t("perf.heaps_free").to_uppercase(), amount: a.free[Place::Card as usize], count: None, color: rgb(FREE) });
+                    }
+                    let named = a.total(Place::Card);
+                    let mut pieces = largest_first(all.clone(), PIECE_LEAST, &t("perf.smaller_pools").to_uppercase());
+                    if used > named {
+                        all.push(Piece { name: "DRV".into(), full: t("perf.unnamed_vram").to_uppercase(), amount: used - named, count: None, color: rgb(UNNAMED) });
+                        pieces.push(all.last().expect("pushed").clone());
+                    }
+                    let whole = pieces.iter().map(|p| p.amount).sum::<u64>().max(budget).max(used);
+                    below.push(StatRow::Bar { name: t("perf.vram").to_uppercase(), pieces, whole, mark: budget, over: false });
+                    let mut parts: Vec<&Piece> = all.iter().filter(|p| p.amount >= ROW_LEAST).collect();
+                    parts.sort_by(|a, b| b.amount.cmp(&a.amount));
+                    below.extend(parts.into_iter().map(|p| detail(p, Unit::Bytes)));
+                }
+            }
+            (rows, graphs, below)
+        }
+
+        /// The title's frames a second lately (from the frames' times).
+        fn presents_per_second(&self) -> f64 {
+            let (n, sum) = self.times.iter().rev().take(60).fold((0u32, 0.0f32), |(n, s), &ms| (n + 1, s + ms));
+            if n == 0 { 0.0 } else { f64::from(n) * 1000.0 / f64::from(sum) }
+        }
+
+        /// Darper's panel parts beyond the base's own rows, each under its
+        /// switch (`DARPER_PANEL_GAME`, `_PICTURE`, `_GPU`, `_MEMORY`, `_CPU`,
+        /// `_SPECS`, `_GRAPHS`, `_COST`; on but the cost, as in Darper).
+        fn darper_rows(&self, rows: &mut Vec<Row>, frame_ms: f32, part: impl Fn(&str, bool) -> bool) {
+            let t = darper_core::i18n::text;
+            let rule = |rows: &mut Vec<Row>| rows.push(Row { band: Band::Rule, spans: Vec::new() });
+            if part("GAME", true) {
+                rule(rows);
+                let console = match crate::console::current() {
+                    crate::console::Console::SeriesS => t("perf.console.series_s"),
+                    _ => t("perf.console.series_x"),
+                };
+                rows.push(line(t("perf.console"), console, Tone::Value));
+                rows.push(line(t("perf.build"), crate::host::build_name().chars().take(18).collect::<String>(), Tone::Dim));
+            }
+            if part("PICTURE", true) {
+                rule(rows);
+                let out = OUTPUT.load(Ordering::Relaxed);
+                let (w, h) = ((out >> 32) as u32, out as u32);
+                if w > 0 {
+                    let (sw, sh) = if crate::dlss::answers() { crate::dlss::render_size(w as i32, h as i32) } else { (w as i32, h as i32) };
+                    rows.push(line(t("perf.scene"), format!("{sw}x{sh}"), Tone::Value));
+                    let hdr = if crate::hdr::hdr_active() { " HDR" } else { "" };
+                    rows.push(line(t("perf.output"), format!("{w}x{h}{hdr}"), Tone::Value));
+                }
+                let upscaler = match crate::dlss::upscaler() {
+                    crate::dlss::DLSS => "DLSS".to_owned(),
+                    crate::dlss::FSR => "FSR".to_owned(),
+                    crate::dlss::DITTO => "DittoSR".to_owned(),
+                    _ => t("perf.upscaler.own").to_owned(),
+                };
+                rows.push(line(t("perf.upscaler"), upscaler, Tone::Value));
+                let generation = match crate::dlssfg::running() {
+                    Some(g) => format!("{} {}x", g.name(), crate::dlssfg::generated_each() + 1),
+                    None => t("perf.off").to_owned(),
+                };
+                rows.push(line(t("perf.frame_gen"), generation, Tone::Value));
+                let reflex = match crate::reflex::mode_now() {
+                    2 => t("perf.reflex.boost"),
+                    1 => t("perf.on"),
+                    _ => t("perf.off"),
+                };
+                rows.push(line(t("perf.reflex"), reflex, Tone::Value));
+                let rays = if crate::bvh::hooked() && !crate::rt_mode::off() { t("perf.ray_tracing.hardware") } else { t("perf.off") };
+                rows.push(line(t("perf.ray_tracing"), rays, Tone::Value));
+            }
+            let pc = self.pc;
+            if part("GPU", true) && pc.read {
+                rule(rows);
+                if crate::host::card_clock_watched() {
+                    rows.push(line(t("perf.gpu_busy"), format!("{:.1} ms", (f64::from(frame_ms) - pc.idle_ms).max(0.0)), Tone::Value));
+                }
+                rows.push(line(t("perf.gpu_wait"), format!("{:.1} ms", pc.gpu_wait_ms), Tone::Value));
+                rows.push(line(t("perf.draws"), format!("{:.0}", pc.draws), Tone::Value));
+                rows.push(line(t("perf.dropped"), format!("{:.0}", pc.dropped), if pc.dropped >= 1.0 { Tone::Fixed } else { Tone::Value }));
+            }
+            if part("MEMORY", true) {
+                rule(rows);
+                let (working, _) = process_memory();
+                rows.push(line(t("perf.game_ram"), format!("{:.1} GB", gb(working)), Tone::Value));
+            }
+            if part("CPU", true) && pc.read {
+                rule(rows);
+                rows.push(line(t("perf.game_cpu"), format!("{:.0}%", pc.cpu_game), Tone::Value));
+                rows.push(line(t("perf.system_cpu"), format!("{:.0}%", pc.cpu_pc), Tone::Value));
+                let free = if pc.free < 3 << 30 { Tone::Fixed } else { Tone::Value };
+                rows.push(line(t("perf.free_ram"), format!("{:.1} / {:.0} GB", gb(pc.free), gb(pc.total)), free));
+                rows.push(line(t("perf.commit_left"), format!("{:.1} GB", gb(pc.commit_left)), Tone::Dim));
+            }
+            if part("SPECS", true) && let Some(host) = crate::host::host() {
+                rule(rows);
+                for l in crate::host::specs::lines(host, usize::from(COLUMNS)) {
+                    rows.push(Row { band: Band::Plain, spans: vec![span(0, l, Tone::Dim)] });
+                }
+            }
+            if part("GRAPHS", true) {
+                for (key, graph) in ["perf.graph.cpu", "perf.graph.ram", "perf.graph.vram"].into_iter().zip(&self.graphs) {
+                    let last = graph.back().copied().unwrap_or(0.0);
+                    rows.push(line(t(key), format!("{:.0}%", last * 100.0), Tone::Dim));
+                    let bars = graph.iter().map(|&v| ((v * 255.0) as u8, if v > 0.9 { Tone::Fixed } else { Tone::Value })).collect();
+                    rows.push(Row { band: Band::Bars(bars), spans: Vec::new() });
+                }
+            }
+            if part("COST", false) {
+                rows.push(line(t("perf.panel_cost"), darper_core::i18n::format("perf.cost_value", &[&format_args!("{:.0}", self.cost_us)]), Tone::Dim));
+            }
+        }
+
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
@@ -530,6 +1135,9 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            // The frame's phases (Darper's per-phase bar, F3).
+            let frame_ms = if n > 0 { sum / n as f32 } else { 0.0 };
+            self.phase_rows(&mut rows, frame_ms);
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
             // physical memory or not, so it reads above the resident figure
@@ -566,7 +1174,75 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            // Darper's panel parts.
+            let part = |name: &str, default: bool| match std::env::var(format!("DARPER_PANEL_{name}")).as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => default,
+            };
+            self.darper_rows(&mut rows, frame_ms, part);
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    /// What the panel says of the PC, from the last reading.
+    #[derive(Clone, Copy, Default)]
+    struct Pc {
+        cpu_game: f64,
+        cpu_pc: f64,
+        free: u64,
+        total: u64,
+        commit_left: u64,
+        /// Per frame: the card with nothing of ours queued, and the
+        /// submitting thread waiting for it (ms); draws, and draws dropped.
+        idle_ms: f64,
+        gpu_wait_ms: f64,
+        draws: f64,
+        dropped: f64,
+        read: bool,
+    }
+
+    /// The process's memory in bytes: in physical memory, and committed.
+    fn process_memory() -> (u64, u64) {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    }
+
+    /// CPU time in 100 ns units: this process's (kernel and user), and the
+    /// whole PC's idle and busy-or-idle.
+    fn cpu_times() -> (u64, u64, u64) {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+        let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (z(), z(), z(), z());
+        // SAFETY: our own process; room for the answers.
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+        let (mut idle, mut sys_kernel, mut sys_user) = (z(), z(), z());
+        // SAFETY: room for the answers.
+        unsafe { GetSystemTimes(&mut idle, &mut sys_kernel, &mut sys_user) };
+        (t(kernel) + t(user), t(idle), t(sys_kernel) + t(sys_user))
+    }
+
+    /// The game's and the PC's CPU use in percent between two [`cpu_times`]
+    /// `seconds` apart on `cores` logical processors.
+    fn cpu_percent(before: (u64, u64, u64), now: (u64, u64, u64), seconds: f64, cores: f64) -> (f64, f64) {
+        let ours = now.0.saturating_sub(before.0) as f64 / 1e7;
+        let game = 100.0 * ours / (seconds * cores).max(1e-9);
+        let (idle, all) = (now.1.saturating_sub(before.1) as f64, now.2.saturating_sub(before.2) as f64);
+        let pc = if all > 0.0 { 100.0 * (all - idle) / all } else { 0.0 };
+        (game.clamp(0.0, 100.0), pc.clamp(0.0, 100.0))
+    }
+
+    #[test]
+    fn cpu_use_is_shared_over_the_cores() {
+        // One core's worth of a second on eight cores: 12.5%; the PC half idle.
+        let (game, pc) = cpu_percent((0, 0, 0), (10_000_000, 5, 10), 1.0, 8.0);
+        assert!((game - 12.5).abs() < 1e-9);
+        assert!((pc - 50.0).abs() < 1e-9);
     }
 }

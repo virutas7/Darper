@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**DarperCity**, `github.com/darpercity/darper`) contains **only** the open-source `darper.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**Darper**, `github.com/TrustNo1/Darper`) contains **only** the open-source `darper.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `darper.exe` outside a `Darper\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/darpercity/darper/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Darper\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://git.gtahub.st/TrustNo1/Darper/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Darper\` folder to update without losing saves or caches.
 
 Expected `Darper\` folder layout:
 ```text
@@ -28,7 +28,7 @@ Darper\
 ├── mods\                 (optional — drop .dll / .asi trainers here)
 ├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and DARPER_MFG_UNLOCKER=1)
 └── bin\
-    ├── darper.exe          <-- replace this with the DarperCity release binary
+    ├── darper.exe          <-- replace this with the Darper release binary
     ├── launch.ps1
     ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
@@ -48,7 +48,7 @@ Double-click **`configure.cmd`** inside your `Darper\` folder and select your un
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
-With DarperCity's `darper.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Darper\bin\darper.exe` path):
+With Darper's `darper.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Darper\bin\darper.exe` path):
 
 - **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
@@ -102,14 +102,14 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 ---
 
-## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Darper)
+## 4. Migrating Game Saves
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Darper because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
+Saves from earlier Darper builds and other ports of the title are compatible because they use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
 
 1. **Close the game completely.**
 2. Open your source save directory:
-   - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
-   - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
+   - **Earlier Darper builds:** `%LOCALAPPDATA%\darper\data\7952987A\`
+   - **Other ports:** their own `data\7952987A\` folder
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
 4. Paste both folders into the active data directory's `7952987A` folder:
    - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Darper\data\7952987A\saves\` and `Darper\data\7952987A\storage\`, because those launchers set `DARPER_DATA_DIR` to the package's `data` folder.
@@ -124,7 +124,7 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Darper becau
 
 ## 5. Using `darper` Inside AmericasLauncher (Optional)
 
-Darper does not require an external launcher, but if you want to build and launch DarperCity from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+Darper does not require an external launcher, but if you want to build and launch Darper from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
 
 1. Close **AmericasLauncher**.
 2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
@@ -132,8 +132,8 @@ Darper does not require an external launcher, but if you want to build and launc
    ```json
    {
      "id": "darper",
-     "name": "DarperCity",
-     "gitUrl": "https://github.com/darpercity/darper.git",
+     "name": "Darper",
+     "gitUrl": "https://git.gtahub.st/TrustNo1/Darper.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -144,7 +144,7 @@ Darper does not require an external launcher, but if you want to build and launc
      ],
      "exe": "target\\release\\darper.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "DarperCity build of darper (github.com/darpercity/darper). Not CNF's original darper or another fork.",
+     "notes": "Darper (git.gtahub.st/TrustNo1/Darper).",
      "recommended": {}
    }
    ```
@@ -172,8 +172,8 @@ On RTX 40 Ada and RTX 50 Blackwell, `DARPER_MFG_UNLOCKER=1` enables darper's bui
    - `<exe dir>\..\mfg\` (for example `Darper\mfg\`)
    - `%LOCALAPPDATA%\darper\mfg\`
    - `%LOCALAPPDATA%\darper\mfg-unlocker\`
-   - `%LOCALAPPDATA%\darner\mfg\`
-   - `%LOCALAPPDATA%\darner\mfg-unlocker\`
+   - `%LOCALAPPDATA%\darper\mfg\`
+   - `%LOCALAPPDATA%\darper\mfg-unlocker\`
    - then `<exe dir>\winmm.dll` (beside `darper.exe`)
 
    Or set `DARPER_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `DARPER_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `darper.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.

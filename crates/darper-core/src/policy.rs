@@ -60,6 +60,12 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Whether `path` is `root` or below it, both resolved as [`resolve`] does
+/// (Darper's, for `crate::folders`' moves).
+pub fn is_within(path: &Path, root: &Path) -> Result<bool, PolicyError> {
+    Ok(resolve(path)?.starts_with(resolve(root)?))
+}
+
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
 fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {

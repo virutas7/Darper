@@ -35,6 +35,7 @@ use darper_formats::bcpack::{self, Tables};
 use darper_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_fast;
 mod stats;
 mod store;
 
@@ -235,7 +236,7 @@ fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
         std::env::var("DARPER_DSTORAGE_STAGING_MB")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
+            .or_else(|_| std::env::var("DARPER_DSTORAGE_STAGING_MB"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|mb| mb.clamp(16, 512) << 20)
@@ -563,7 +564,7 @@ fn total_ram_gib() -> Option<u64> {
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
 /// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `DARPER_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// `DARPER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -609,7 +610,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let workers = std::env::var("DARPER_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+            .or_else(|_| std::env::var("DARPER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
@@ -1321,13 +1322,23 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. libdeflate goes first (`DARPER_INFLATE`,
+/// [`inflate_fast`]); anything it does not take whole goes through zlib-rs.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = darper_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || {
+        if inflate_fast::on()
+            && let Some(n) = inflate_fast::inflate(source, out)
+        {
+            return Ok(n);
+        }
+        inflate_zlib_rs(source, out)
+    })
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+/// [`inflate`] through zlib-rs: the decoder every chunk ends in when
+/// libdeflate is off or does not take it.
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1476,7 +1487,20 @@ fn into_destination(
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
+    // A destination in card memory the CPU maps (`DARPER_REBAR_POOLS=1`,
+    // `darper_gpu::rebar_pool`): decoded in the PC's memory, then copied in
+    // whole. Inflating reads back what it wrote (its matches), and a read of
+    // that memory costs about a microsecond a load.
+    let done = if darper_gpu::rebar_pool::contains(request.destination as u64, len as u64) {
+        let mut staged = vec![0u8; len];
+        let done = fill(&mut staged);
+        if let Ok(n) = done {
+            out[..n.min(len)].copy_from_slice(&staged[..n.min(len)]);
+        }
+        done
+    } else {
+        fill(out)
+    };
     // The GPU side is told the bytes changed once they are in: `fill` reads
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with

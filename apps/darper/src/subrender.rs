@@ -1,5 +1,7 @@
 //! More recording threads than the title's build has: eight, or what
-//! `DARPER_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! `DARPER_RECORDING_THREADS` asks (F1 > Advanced; 6 to 8, `title` or 5
+//! leaves the title as it is), else `DARPER_SUBRENDER_WORKERS` (6 to 8; 5
+//! leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -620,19 +622,56 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
+/// `DARPER_RECORDING_THREADS` asks for (Darper's switch, F1 > Advanced >
+/// Recording threads: `title` or 5 the title's own, 6 to `most`), else what
 /// `DARPER_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("DARPER_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: DARPER_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+    let recording = std::env::var("DARPER_RECORDING_THREADS").ok();
+    let workers = std::env::var("DARPER_SUBRENDER_WORKERS").ok();
+    let (threads, bad) = asked_of(recording.as_deref(), workers.as_deref(), most);
+    if let Some((var, text)) = bad {
+        tracing::warn!("recording threads: {var}={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
     }
+    threads
+}
+
+/// [`asked`] for the two variables' values: the count, and the variable
+/// and value that did not read as one (the title then keeps its own).
+/// `DARPER_RECORDING_THREADS` goes first and also takes `title`; empty is
+/// unset.
+fn asked_of<'a>(recording: Option<&'a str>, workers: Option<&'a str>, most: usize) -> (Option<usize>, Option<(&'static str, &'a str)>) {
+    let set = |v: Option<&'a str>| v.filter(|t| !t.trim().is_empty());
+    let (var, text) = match (set(recording), set(workers)) {
+        (Some(t), _) => ("DARPER_RECORDING_THREADS", t),
+        (None, Some(t)) => ("DARPER_SUBRENDER_WORKERS", t),
+        (None, None) => return ((most > BUILT).then_some(most), None),
+    };
+    if var == "DARPER_RECORDING_THREADS" && text.trim().eq_ignore_ascii_case("title") {
+        return (None, None);
+    }
+    match text.trim().parse::<usize>() {
+        Ok(n) if n == BUILT => (None, None),
+        Ok(n) if (BUILT + 1..=most).contains(&n) => (Some(n), None),
+        _ => (None, Some((var, text))),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recording_threads_go_before_subrender_workers() {
+    // Unset: the most the build's table gives (the base's default).
+    assert_eq!(asked_of(None, None, 8), (Some(8), None));
+    assert_eq!(asked_of(Some(""), None, 8), (Some(8), None));
+    assert_eq!(asked_of(None, None, BUILT), (None, None));
+    // Darper's switch, and its words.
+    assert_eq!(asked_of(Some("title"), Some("8"), 8), (None, None));
+    assert_eq!(asked_of(Some("5"), None, 8), (None, None));
+    assert_eq!(asked_of(Some("6"), Some("8"), 8), (Some(6), None));
+    assert_eq!(asked_of(Some(" 7 "), None, 8), (Some(7), None));
+    assert_eq!(asked_of(Some("9"), None, 8), (None, Some(("DARPER_RECORDING_THREADS", "9"))));
+    // The base's own name where Darper's is unset.
+    assert_eq!(asked_of(None, Some("6"), 8), (Some(6), None));
+    assert_eq!(asked_of(None, Some("title"), 8), (None, Some(("DARPER_SUBRENDER_WORKERS", "title"))));
 }
 
 /// Gives the title in the image at `base` the recording threads

@@ -52,6 +52,9 @@ pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+/// F1's screen effects (`emit/postfx.rs`): keyed only in the programs they change
+/// (`emit::postfx_key`).
+pub(crate) const SCOPED_POSTFX: &str = include_str!("emit/postfx.rs");
 
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`darper-gpu` `shader_cache`): a
@@ -109,6 +112,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_INTERSECT,
         SCOPED_PERM,
         SCOPED_COUNTED,
+        SCOPED_POSTFX,
     ]
 }
 
@@ -129,6 +133,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`DARPER_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "DARPER_EARLY_DEPTH",
     "DARPER_LOOP_REPORT",
     "DARPER_MESH_EDGE_FLAGS",
     "DARPER_SHADER_LOOP_LIMIT",

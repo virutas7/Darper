@@ -95,7 +95,8 @@ pub fn shows(part: Part) -> bool {
 pub fn sides() -> (bool, bool) {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
-        c = corner_of(&var("panel_corner").unwrap_or_default());
+        // (Darper's `DARPER_HUD_SIDE`, F1 > Display and info, when the panels' own is not set.)
+        c = corner_of(&var("panel_corner").or_else(|| var("hud_side")).unwrap_or_default());
         CORNER.store(c, Ordering::Relaxed);
     }
     (c & 1 != 0, c & 2 != 0)
@@ -132,7 +133,7 @@ pub fn scale() -> f32 {
 /// False if the key is not one of theirs.
 pub fn set(key: &str, value: &str) -> bool {
     match key {
-        "panel_corner" => CORNER.store(corner_of(value), Ordering::Relaxed),
+        "panel_corner" | "hud_side" => CORNER.store(corner_of(value), Ordering::Relaxed),
         "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
         "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),

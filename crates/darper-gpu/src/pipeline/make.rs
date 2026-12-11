@@ -1,8 +1,12 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
-//! across the top of the picture ([`progress`]). Translating a shader and
+//! Host pipelines are made by workers, from the start on: every one the
+//! title creates is queued at once. Darper's preloader (`darper preload`,
+//! `super::preload`) made the blobs of those an earlier run listed before the
+//! game started, so most are loaded from their blob in milliseconds. The
+//! base's own preloader is kept behind `DARPER_PORTED_HOLD=1` ([`ported_hold`]):
+//! with it every pipeline the list of an earlier run names ([`listed`],
+//! `super::created`) is queued too, and the title is kept at its menu until
+//! the queue is empty ([`holding_input`]), with the count across the top of
+//! the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
 //! made at the first draw, each held the title's thread for its making
@@ -72,6 +76,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// When a compile the memory guard put off may be tried again
+    /// (`crate::host::now_ms`; 0: none put off), [`Pending::defer`].
+    retry_at: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -106,6 +113,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -127,6 +135,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -204,6 +213,7 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        crate::memguard::take_deferred();
         let warmed = warm_or_make(
             skip,
             || {
@@ -234,6 +244,10 @@ impl Pending {
                 made
             },
         );
+        // Its compile put off by the memory guard: not made yet, not refused (`crate::memguard`).
+        if crate::memguard::take_deferred() && matches!(warmed, Some(None)) {
+            return self.defer();
+        }
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
@@ -395,6 +409,41 @@ pub(crate) fn note_dropped(p: &Pending) {
     );
 }
 
+/// How long a pipeline whose compile the memory guard put off waits before it
+/// is tried again.
+const RETRY_AFTER_MS: u64 = 1000;
+
+impl Pending {
+    /// Whether a compile the memory guard put off waits for its time to be
+    /// tried again.
+    fn retry_waits(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        at != 0 && crate::host::now_ms() < at
+    }
+
+    /// The build was put off for the PC's low memory (`crate::memguard`): not
+    /// recorded as refused, and queued again by the first ask after
+    /// [`RETRY_AFTER_MS`]; its draws are dropped until it is made. Wakes the
+    /// threads waiting for it, which give up waiting ([`Pending::retry_waits`]).
+    fn defer(&self) {
+        static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+        let reason = "memory guard";
+        let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?self.shaders,
+                so_far = n, reason,
+                "host pipeline not made: {reason}; it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
+            );
+        }
+        self.retry_at.store(crate::host::now_ms().saturating_add(RETRY_AFTER_MS).max(1), Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
@@ -442,10 +491,8 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `DARPER_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("DARPER_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("DARPER_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        // Not in a preload's process (`super::preload`): it makes blobs only.
+        !super::preload::preloading() && parse_keep_drawn_pipelines(std::env::var("DARPER_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
 
@@ -650,7 +697,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_drawn(&p.key);
         }
     }
-    if p.made.get().is_none() {
+    // (A compile put off for memory is not waited for: nothing makes it until its pause is over.)
+    if p.made.get().is_none() && !p.retry_waits() {
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -833,7 +881,7 @@ struct Episode {
 static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
 
 /// Library loads and compiles so far.
-fn made_so_far() -> u64 {
+pub(super) fn made_so_far() -> u64 {
     super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed)
 }
 
@@ -899,7 +947,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.retry_waits() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -914,6 +962,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    bench_wait(p, waited);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1226,6 +1275,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    bench_wait(p, whole);
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1269,7 +1319,7 @@ fn until_made(p: &Pending, left: Duration) {
     loop {
         boost_maker(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
+        if p.made.get().is_some() || p.retry_waits() {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
@@ -1458,6 +1508,21 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `DARPER_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
+    if !ported_hold() {
+        // Darper's preloader (`darper preload`, before the game) made the
+        // listed pipelines' blobs: nothing is queued ahead of the title, and
+        // the title is not held at its menu. The manifest is still read, so
+        // that what the title creates passes over the blobs it names.
+        let spawned = std::thread::Builder::new()
+            .name("darper-pipelines-manifest".into())
+            .spawn(super::manifest::load);
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "pipelines: no thread to read the warm manifest");
+        }
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        progress();
+        return;
+    }
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("darper-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -1544,6 +1609,29 @@ fn quad_prewarm() -> bool {
 
 /// The value of `DARPER_QUAD_PREWARM`: on only for `1`.
 fn parse_quad_prewarm(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `DARPER_PORTED_HOLD=1` (off by default): the base's own preloader, as it
+/// was before Darper's replaced it: every pipeline the list of earlier runs
+/// names is queued at the title's first creation ([`listed`]), the title is
+/// held at its menu until they are made ([`holding_input`]), and the count
+/// shows across the top of the picture ([`progress`]). Off, Darper's
+/// preloader (`darper preload`, the app's `preload.rs`) makes their blobs
+/// before the game, and the title makes what it creates as it goes.
+fn ported_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_ported_hold(std::env::var("DARPER_PORTED_HOLD").ok().as_deref());
+        if on {
+            tracing::info!("pipelines (DARPER_PORTED_HOLD=1): the listed pipelines are made at the menu, the title is held until then");
+        }
+        on
+    })
+}
+
+/// The value of `DARPER_PORTED_HOLD`: on only for `1`.
+fn parse_ported_hold(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
@@ -1704,9 +1792,6 @@ fn progress() {
                             "pipelines (DARPER_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
-                    if preload_asked(std::env::var("DARPER_PRELOAD").ok().as_deref()) {
-                        preload_done(made);
-                    }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1720,9 +1805,13 @@ fn progress() {
             } else {
                 empty_since = None;
             }
+            // Shown whenever pipelines are being made that the preload did not make (it was
+            // stopped early, or a new build or driver needs them): at the load's hold, where
+            // the screen is otherwise black, and for a batch in play. Small, in the middle of
+            // the top, gone when the queue is empty.
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                crate::overlay::display::show_progress(made, of, loading_cache);
             }
         }
     });
@@ -1733,30 +1822,13 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it, the panel widened
-/// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = darper_core::i18n::text(key);
-    let count = format!("{made} / {of}");
-    let count_w = darper_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
-                ],
-            },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
-        ],
+/// A pipeline wait of a draw or dispatch thread that ended, for the
+/// benchmark record (`crate::bench`): its time, and whether it ended
+/// without a usable pipeline.
+fn bench_wait(p: &Pending, waited: Duration) {
+    if crate::bench::on() {
+        crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
     }
-    .fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -1811,6 +1883,7 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+        let began = Instant::now();
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -1818,6 +1891,7 @@ fn wait(p: &Pending, frame: u64) {
         } else {
             until_made(p, left);
         }
+        bench_wait(p, began.elapsed());
     });
 }
 
@@ -1827,7 +1901,9 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = darper_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        let began = Instant::now();
         until_made(p, left);
+        bench_wait(p, began.elapsed());
     });
 }
 
@@ -1958,6 +2034,10 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    // Put off for memory: queued again by the first ask after its pause ([`Pending::defer`]).
+    if p.retry_waits() {
+        return;
+    }
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
@@ -2090,7 +2170,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs (taken from the Darner fork, `0a7cc751e`).
+/// the title's programs (taken from the Darper fork, `0a7cc751e`).
 /// `DARPER_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
@@ -2493,7 +2573,8 @@ fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut invalid = Vec::new();
     for raw in value.unwrap_or_default().split(',') {
         let token = raw.trim();
-        if token.is_empty() {
+        // ("0" names nothing: Darper's "none of them", its play default.)
+        if token.is_empty() || token == "0" {
             continue;
         }
         let hash = token
@@ -2517,7 +2598,14 @@ fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
         let value = std::env::var("DARPER_LEAVE_OUT").ok();
-        let (hashes, invalid) = parse_leave_out(value.as_deref());
+        let (mut hashes, invalid) = parse_leave_out(value.as_deref());
+        // F1 > Lighting > Distant RT shadows OFF: the four distant passes join the list,
+        // whatever the whole-list value says (`crate::lighting_passes`).
+        for hash in crate::lighting_passes::distant_shadows_left_out() {
+            if !hashes.iter().any(|h| h == hash) {
+                hashes.push((*hash).to_owned());
+            }
+        }
         if !invalid.is_empty() {
             tracing::warn!(
                 invalid = ?invalid,
@@ -2546,48 +2634,32 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (DARPER_AMD_GLASS_PREPASS=1 keeps it)");
     }
+    if crate::lighting_passes::water_light_left_out(shaders.iter().map(|s| s.hash.as_str())) {
+        return Some("the water's tiled light, left out (DARPER_WATER_LIGHT=0)");
+    }
     None
 }
 
-/// `DARPER_PRELOAD=1` (off unless set): the run only makes the pipelines the
-/// list of earlier runs names, then leaves before any input, once the
-/// list and the blobs are on disk; the next start finds them all and its
-/// hold at the menu is short. `DARPER_PRELOAD_FLUSH_S` (default 120): how long
-/// it waits at most for the blob writer before leaving.
-fn preload_done(made: u64) {
-    super::blobs::save_created();
-    // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("DARPER_PRELOAD_FLUSH_S").ok().as_deref()));
-    let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
-        std::thread::sleep(Duration::from_millis(100));
+/// What a preload's child process (`super::preload::make`) does with a
+/// listed pipeline: makes it for its blob alone, passed over when its blob is
+/// on disk already (`super::blobs::unless_on_disk`), and lets it go. Whether
+/// it was made or its blob was there. Nothing of the run's queue, residency or
+/// manifest is touched: a preload's processes are not the game's.
+pub(super) fn make_for_preload(p: &Pending) -> bool {
+    if let Some(why) = left_out(&p.shaders) {
+        tracing::info!(pipeline = %p.key, reason = why, "pipeline: left out");
+        return false;
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    std::process::exit(0);
-}
-
-const PRELOAD_FLUSH_S: u64 = 120;
-
-/// Whether `DARPER_PRELOAD`'s value asks for a preload run, which leaves
-/// before any input: only `1` (or `on`, `true`, `yes`), case and
-/// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
-/// keeps the space in `set DARPER_PRELOAD=0 && ...`) among them, is a
-/// normal run.
-fn preload_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-/// `DARPER_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
-fn flush_limit_s(value: Option<&str>) -> u64 {
-    value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
-}
-
-/// Whether a preload run leaves: the blob writer has none queued (and had
-/// a moment to be handed the last), or `limit` has passed. With a fixed
-/// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+    forget_described();
+    crate::memguard::take_deferred();
+    let (made, passed) = super::blobs::unless_on_disk(true, || match &p.base {
+        None => HostPipeline::new(&p.shaders, p.graphics.as_deref(), false),
+        Some(base) => HostPipeline::new(&p.shaders, base.graphics.as_deref(), true),
+    });
+    forget_described();
+    // (Put off by the memory guard: not made; the preload's next pass makes it.)
+    crate::memguard::take_deferred();
+    made.is_some() || passed
 }
 
 #[cfg(test)]
@@ -2668,23 +2740,15 @@ mod tests {
     }
 
     #[test]
-    fn preload_runs_only_when_asked_for() {
-        assert!(!preload_asked(None));
-        // `set DARPER_PRELOAD=0 && darper ...` in cmd keeps the space before `&&`.
-        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
-            assert!(!preload_asked(Some(off)), "{off:?}");
+    fn the_base_preloader_holds_only_when_asked_for() {
+        assert!(!parse_ported_hold(None));
+        for off in ["0", "", " ", "on", "yes", "2"] {
+            assert!(!parse_ported_hold(Some(off)), "{off:?}");
         }
-        for on in ["1", " 1 ", "on", "True", "yes"] {
-            assert!(preload_asked(Some(on)), "{on:?}");
+        for on in ["1", " 1 ", "1
+"] {
+            assert!(parse_ported_hold(Some(on)), "{on:?}");
         }
-    }
-
-    #[test]
-    fn flush_limit_reads_a_padded_number() {
-        assert_eq!(flush_limit_s(None), PRELOAD_FLUSH_S);
-        assert_eq!(flush_limit_s(Some("30")), 30);
-        assert_eq!(flush_limit_s(Some("30 ")), 30);
-        assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
     }
 
     #[test]
@@ -2736,6 +2800,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            lighting: Default::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -2766,6 +2831,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            lighting: Default::default(),
         })
     }
 
@@ -2850,18 +2916,6 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
-    }
-
-    #[test]
-    fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
-        let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
-        // Not in its first second: the last blobs may not be queued yet.
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
     }
 
     #[test]
@@ -3496,5 +3550,47 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+        // Darper's "none of them".
+        assert_eq!(parse_leave_out(Some("0")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod put_off_tests {
+    use super::*;
+
+    /// A compile the memory guard put off: the pipeline is not recorded as
+    /// refused, a thread waiting for it leaves, it is not queued or waited for
+    /// during its pause, and the pause ends.
+    #[test]
+    fn a_pipeline_whose_compile_was_put_off_for_memory_is_made_later() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.asked.store(0, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.retry_waits(), "nothing put off yet");
+        // A draw's thread waits for it while it is being made.
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                until_made(&p, Duration::from_secs(20));
+                began.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        p.defer();
+        assert!(waiter.join().unwrap() < Duration::from_secs(10), "the waiter left when it was put off");
+        assert!(p.made.get().is_none(), "not recorded as refused");
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "the next ask queues it again");
+        assert!(p.retry_waits(), "but not at once");
+        // Not queued during the pause, and a draw does not wait for it.
+        start(&p, REQUESTED);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let began = Instant::now();
+        assert!(ready(&p).is_none(), "its draw is dropped");
+        assert!(began.elapsed() < Duration::from_millis(400), "no budget spent waiting for a paused pipeline");
+        // The pause is over: an ask queues it again.
+        p.retry_at.store(1, Ordering::Relaxed);
+        assert!(!p.retry_waits());
     }
 }

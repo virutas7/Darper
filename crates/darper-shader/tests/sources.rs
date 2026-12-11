@@ -54,6 +54,7 @@ const SCOPED: &[&str] = &[
     "emit/intersect.rs",
     "emit/lower/perm.rs",
     "emit/own_bits.rs",
+    "emit/postfx.rs",
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
 ];

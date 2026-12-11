@@ -621,6 +621,10 @@ impl Spans {
 }
 
 mod copy_stream;
+mod priority;
+pub(crate) mod specs;
+/// The benchmark record's row of every presented frame (`DARPER_BENCH_CSV`, `crate::bench`).
+pub(crate) mod frame_log;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -641,7 +645,7 @@ struct GenSpans {
     spans: Spans,
 }
 
-// Adapted from CNF-Darper (72dadfb). Prove that each destination is written
+// Adapted from the original base (72dadfb). Prove that each destination is written
 // in ascending, disjoint spans. Different buffers may be interleaved.
 // Bound the scan's per-item work and keep the existing planner for all
 // other cases, including empty and overflowing spans.
@@ -1955,12 +1959,52 @@ pub(crate) fn log_removal_context() {
 /// detiling), then waiting for the GPU.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// What the frame lines took of [`SUBMISSION_US`] ([`take`]).
+static SUBMISSION_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Takes what a counter the periodic lines zero holds, and adds it to
+/// `taken`, so `taken + counter` ([`total`]) only grows over the run: the
+/// benchmark record (`crate::bench`) turns that total into the change since
+/// its last row. A counter that is also decremented (`PREPARING`) can wrap
+/// below zero for a moment; the wrapping sum still comes out right.
+pub(crate) fn take(counter: &std::sync::atomic::AtomicU64, taken: &std::sync::atomic::AtomicU64) -> u64 {
+    let value = counter.swap(0, Ordering::Relaxed);
+    taken.fetch_add(value, Ordering::Relaxed);
+    value
+}
+
+/// The run's total of a counter [`take`] zeroes: what was taken plus what it
+/// holds now (wrapping; see [`take`]).
+pub(crate) fn total(counter: &std::sync::atomic::AtomicU64, taken: &std::sync::atomic::AtomicU64) -> u64 {
+    taken.load(Ordering::Relaxed).wrapping_add(counter.load(Ordering::Relaxed))
+}
+
+/// From a submission's call into [`Host::submit`] (before its idle sweep) to
+/// where its preparing starts, in microseconds since the start, summed over
+/// submitting threads: the sweep, the submission lock's wait and the steps
+/// before the preparing. One add a submission, while the benchmark record is
+/// on.
+pub(crate) static SUBMIT_BEFORE_PREP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since when the card has had nothing of ours queued on either host queue
+/// ([`now_us`] plus one), while the clock's watchers have seen it so and no
+/// send has ended it; 0 otherwise. For the benchmark record: [`CARD_CLOCK_US`]
+/// books an idle stretch only when it ends.
+pub(crate) static IDLE_SINCE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The card's memory at the last [`Host::video_memory`] while the benchmark
+/// record is on: budget, use, the PC's shared memory's use and budget, in
+/// bytes; and when it was read ([`now_ms`] plus one; 0 never).
+pub(crate) static VIDEO_MEMORY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static VIDEO_MEMORY_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// What the frame lines took of [`COPY_BACK`] ([`take`]).
+static COPY_BACK_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued on either
@@ -1977,6 +2021,19 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// What the frame lines took of [`CARD_CLOCK_US`] ([`take`]).
+static CARD_CLOCK_TAKEN: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`CARD_CLOCK_US`]'s first and third (the card with nothing of ours
+/// queued; the submitting thread waiting for the card), in microseconds
+/// since the start: the F3 panel's GPU rows (`crate::overlay::perf`).
+pub(crate) static CARD_CLOCK_TOTAL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the card's clock watches both host queues (its idle time is
+/// then a measure).
+pub(crate) fn card_clock_watched() -> bool {
+    CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed))
+}
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -2004,7 +2061,9 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    CARD_CLOCK_US[2].fetch_add(us, Ordering::Relaxed);
+    CARD_CLOCK_TOTAL[1].fetch_add(us, Ordering::Relaxed);
 }
 
 /// What [`CARD_CLOCK_US`] is measured with.
@@ -2142,6 +2201,9 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             clock_both(&mut state);
             if state.idle[other].is_some() {
                 state.none = Some((now, worked()));
+                if crate::bench::on() {
+                    IDLE_SINCE_US.store(now_us() + 1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -2238,7 +2300,7 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// ([`CARD_CLOCK_WATCHED`]).
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
     let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        std::array::from_fn(|i| take(&CARD_CLOCK_US[i], &CARD_CLOCK_TAKEN[i]) as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
@@ -2283,6 +2345,8 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+/// What the frame lines took of [`PREPARING`] ([`take`]).
+static PREPARING_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -2421,6 +2485,7 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    priority::raise_current();
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
@@ -2848,7 +2913,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs darper supports are listed.
-const SUPPORTED_GPUS: &str = "https://github.com/darpercity/darper/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://git.gtahub.st/TrustNo1/Darper/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -3147,11 +3212,12 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         // Streamline, only on explicit opt-in (`DARPER_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        // loaded before the device. Unset, nothing of it is loaded or run; nor
+        // in a preload's process, which presents nothing (`pipeline::preload`).
+        if crate::slfg::backend_streamline() && !crate::pipeline::preload::preloading() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "DarperCity (github.com/darpercity/darper): darper build {}", build_name());
+        tracing::info!(build = build_name(), "Darper (github.com/TrustNo1/Darper): darper build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -3332,11 +3398,31 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut idx = 0u32;
+        // The card F1 > Picture > GPU names (`DARPER_ADAPTER`) first, then this order (`crate::adapter`).
+        let mut found: Vec<IDXGIAdapter1> = Vec::new();
         while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(found.len() as u32, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
-            idx += 1;
+            found.push(adapter);
+        }
+        let named = crate::adapter::named();
+        let names: Vec<String> = found
+            .iter()
+            .map(|a| {
+                unsafe { a.GetDesc1() }.map_or_else(
+                    |_| String::new(),
+                    |d| String::from_utf16_lossy(&d.Description[..d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len())]),
+                )
+            })
+            .collect();
+        if let Some(n) = &named
+            && !names.iter().any(|name| crate::adapter::matches(name, n))
+        {
+            tracing::warn!("host device: no card's name holds DARPER_ADAPTER=\"{n}\"; the usual order is taken");
+        }
+        for i in crate::adapter::ordered(&names, named.as_deref()) {
+            let adapter = found[i].clone();
+            let idx = i as u32 + 1;
             let desc = unsafe { adapter.GetDesc1() }.ok();
             if let Some(ref d) = desc
                 && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
@@ -6004,6 +6090,8 @@ const WHY_FENCE: usize = 10;
 /// Then: the settles for title memory read, by what read it (a buffer
 /// copy, a fill of upload memory, another host copy).
 static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+/// What the frame lines took of [`LATE_STATS`] ([`take`]).
+static LATE_STATS_TAKEN: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
@@ -7421,7 +7509,7 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
-    let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s: Vec<f64> = LATE_STATS.iter().zip(&LATE_STATS_TAKEN).map(|(s, t)| take(s, t) as f64 / frames).collect();
     tracing::debug!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
@@ -8999,7 +9087,12 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if crate::bench::on() {
+                    IDLE_SINCE_US.store(0, Ordering::Relaxed);
+                }
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_CLOCK_TOTAL[0].fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -10965,6 +11058,8 @@ impl Host {
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        // The benchmark record's time before the preparing ([`SUBMIT_BEFORE_PREP_US`]).
+        let bench_called = crate::bench::on().then(std::time::Instant::now);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
@@ -11048,6 +11143,10 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        if let Some(called) = bench_called {
+            let before = started.saturating_duration_since(called).as_micros() as u64;
+            SUBMIT_BEFORE_PREP_US.fetch_add(before, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -14221,6 +14320,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
+#[track_caller]
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, dst.len());
@@ -14229,15 +14329,25 @@ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
+#[track_caller]
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_to(src, dst, len, true)
 }
 
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
+#[track_caller]
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // A source in a pool of card memory the CPU maps (`DARPER_REBAR_POOLS=1`;
+    // a CPU read of it is about 1 us a load): read through the card when it
+    // is big enough, else counted by the line asking. One load with no pool.
+    // SAFETY: with `in_place` the destination is memory of ours, writable
+    // for `len` bytes, that nothing else writes meanwhile.
+    if in_place && let Some(done) = unsafe { crate::rebar_pool::read_title(src as usize, dst, len) } {
+        return done;
+    }
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
     if in_place && crate::safecopy::read(src, dst, len) {
@@ -14289,6 +14399,9 @@ pub(crate) fn on_wine() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (Into a pool of card memory the CPU maps, `DARPER_REBAR_POOLS`: a
+    // write, which costs nothing more there; counted.)
+    crate::rebar_pool::wrote(dst as usize, len);
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
     // `WriteProcessMemory`) are wineserver requests, thousands a second
     // in gameplay behind one busy server thread; a read of our own process
@@ -14779,6 +14892,8 @@ impl Headline {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    /// The benchmark record's half (`DARPER_BENCH_CSV`), when it is on.
+    frame_log: Option<frame_log::FrameLog>,
     since: std::time::Instant,
     frames: u32,
     /// The frames presented since the last logged line: what the counters
@@ -14799,10 +14914,21 @@ struct Meter {
     plots: Plots,
 }
 
+impl Drop for Meter {
+    /// The rows so far reach the file (the presenter is dropped), without
+    /// waiting: the record's writer flushes within its next sleep.
+    fn drop(&mut self) {
+        if let Some(log) = &self.frame_log {
+            log.flush();
+        }
+    }
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
         Meter {
+            frame_log: frame_log::FrameLog::open(now),
             since: now,
             frames: 0,
             line_frames: 0,
@@ -14849,6 +14975,17 @@ impl Meter {
         self.intervals = times;
     }
 
+    /// The benchmark record's row of the frame just presented (nothing
+    /// while `DARPER_BENCH_CSV` is unset). Before [`Meter::frame`], whose
+    /// swaps the row's totals do not need ([`take`]) but which would
+    /// otherwise run first. `host` refreshes the card's memory readings when
+    /// they are older than [`frame_log::VRAM_REFRESH_MS`].
+    fn bench_row(&mut self, host: &Host, presented: frame_log::Presented) {
+        if let Some(log) = &mut self.frame_log {
+            log.row(host, std::time::Instant::now(), presented);
+        }
+    }
+
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         self.frame_at(hwnd, std::time::Instant::now());
@@ -14868,6 +15005,9 @@ impl Meter {
         self.line_frames += 1;
         self.plots.frame();
         crate::overlay::perf::frame();
+        // (Not in tests: it marks a build's first start in the user's folder.)
+        #[cfg(not(test))]
+        crate::overlay::display::frame();
         crate::cardzones::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -14876,19 +15016,20 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        crate::overlay::display::second(fps);
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+            take(&SUBMISSION_US[i], &SUBMISSION_TAKEN[i]) as f64 / 1000.0 / frames
         });
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            take(&PREPARING[i], &PREPARING_TAKEN[i]) as f64 / scale / frames
         });
         let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+            take(&COPY_BACK[i], &COPY_BACK_TAKEN[i]) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
@@ -15175,6 +15316,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::rebar_pool::line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -15204,7 +15346,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | DarperCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | Darper {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -15238,13 +15380,47 @@ impl Meter {
 pub fn build_name() -> &'static str {
     match option_env!("DARPER_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => "dev",
+        _ => unnamed_build(),
     }
+}
+
+/// A build made without a name: `dev-YYYY.MM.DD`, the day its exe was
+/// written, so the title bar and the logs do not read the same for every
+/// such build; `dev` where that day is not known.
+fn unnamed_build() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let written = std::env::current_exe().and_then(std::fs::metadata).and_then(|m| m.modified()).ok();
+        let secs = written.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        secs.map_or_else(|| "dev".to_owned(), |s| format!("dev-{}", civil_day(s / 86_400)))
+    })
+}
+
+/// Days since 1970-01-01 as `YYYY.MM.DD` (UTC).
+fn civil_day(days: u64) -> String {
+    // Howard Hinnant's days-to-civil, for days from the epoch on.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}.{m:02}.{d:02}")
 }
 
 #[cfg(test)]
 mod headline_tests {
     use super::*;
+
+    #[test]
+    fn days_are_civil_dates() {
+        assert_eq!(super::civil_day(0), "1970.01.01");
+        assert_eq!(super::civil_day(20_797), "2026.12.10");
+        assert_eq!(super::civil_day(11_016), "2000.02.29");
+    }
 
     #[test]
     fn the_build_name_is_never_empty() {
@@ -17212,7 +17388,7 @@ impl Host {
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
-            && !crate::planes::exposure_active()
+            && !crate::planes::picture_adjusted()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -17294,13 +17470,26 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        // A screenshot the remote block asked for (`crate::screenshot`) is
+        // read back at once too.
+        let shot = crate::screenshot::take();
+        let read_now = read_now || shot.is_some();
+        // Held off for a movie (`DARPER_MOVIE_GATE`) or by the idle power saver
+        // (`DARPER_PAUSE_IDLE_SECS`): this frame is shown as it is.
+        let fg_held = crate::moviegate::take() | crate::pauseidle::active();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; darper's own stays out.
         let streamline = crate::slfg::live();
+        // (The benchmark record times the host's Present call.)
+        let call_began = crate::bench::get().map(|_| std::time::Instant::now());
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now || fg_held)
         {
+            // Frame generation presented it (its own Present results do not
+            // come back here): status 0.
+            let call_us = call_began.map(|at| at.elapsed().as_micros() as u64);
+            p.meter.bench_row(self, frame_log::Presented { present: frame, first: 0, retry: None, call_us });
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -17374,6 +17563,22 @@ impl Host {
                     }
                 })
                 .flatten();
+            // The screenshot: the picture drawn into the back buffer, or the
+            // texture copied into it whole.
+            let shot = shot.and_then(|path| {
+                let read = if drawn {
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    }
+                    crate::screenshot::read_back(&self.device, list, &back, 0)
+                } else {
+                    crate::screenshot::read_back(&self.device, list, texture, 0)
+                };
+                if read.is_none() {
+                    tracing::warn!("screenshot not taken: no read-back buffer");
+                }
+                read.map(|(buffer, footprint)| (path, buffer, footprint))
+            });
             let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
@@ -17416,19 +17621,35 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            // The list was run and waited for (`read_now`): the rows are there.
+            if let Some((path, buffer, footprint)) = shot {
+                crate::screenshot::save(path, &buffer, &footprint);
+            }
             {
                 let _zone = darper_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                // `DARPER_PACE`: right after the refresh the frame is due at, with no tearing.
+                let paced = !streamline && crate::refreshpace::on() && crate::refreshpace::wait(&p.swap_chain, crate::refreshpace::scene(crate::draw::drawn()));
+                // The record's call time: the swap chain's `Present` and what
+                // follows it here (Streamline's after-present hook), not the
+                // pacing wait before it.
+                let call_began = call_began.map(|_| std::time::Instant::now());
+                let result = p.swap_chain.Present(0, if paced { DXGI_PRESENT(0) } else { present_flags() });
+                presented(result);
+                if paced {
+                    crate::refreshpace::presented();
+                }
                 if streamline {
                     crate::slfg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+                let call_us = call_began.map(|at| at.elapsed().as_micros() as u64);
+                p.meter.bench_row(self, frame_log::Presented { present: frame, first: result.0, retry: None, call_us });
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -17464,7 +17685,9 @@ impl Host {
             });
             let no_tearing = std::env::var("DARPER_NO_TEARING")
                 .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+                // Darper's switch (F1 > Display and info > Tearing): `0` presents at the next refresh.
+                || std::env::var("DARPER_TEARING").is_ok_and(|v| v.trim() == "0");
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
@@ -17562,7 +17785,8 @@ impl Host {
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
             let display_mode = std::env::var("DARPER_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+                // Darper's `DARPER_FULLSCREEN=1` (or `stretch`): the borderless window.
+                .or_else(|_| std::env::var("DARPER_FULLSCREEN").map(|v| if matches!(v.trim(), "1" | "stretch") { "borderless".to_owned() } else { String::new() }))
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
@@ -17785,6 +18009,13 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
+        if crate::bench::on() {
+            let seen = [own.Budget, own.CurrentUsage, shared.CurrentUsage, shared.Budget];
+            for (cell, v) in VIDEO_MEMORY.iter().zip(seen) {
+                cell.store(v, Ordering::Relaxed);
+            }
+            VIDEO_MEMORY_AT.store(now_ms() + 1, Ordering::Release);
+        }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
@@ -17867,6 +18098,15 @@ impl Host {
             let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
             Some(Self::nvidia_driver_version_from_umd(umd))
         })
+    }
+
+    /// The card's name as the system gives it (the start's notice says it).
+    pub(crate) fn adapter_name(&self) -> Option<String> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI descriptor query on a live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(String::from_utf16_lossy(&desc.Description[..len]))
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -18026,6 +18266,12 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
+            // ReBAR off (F1, `DARPER_GPU_UPLOAD=0`): as on a PC without it.
+            if crate::barcap::forced_off() {
+                tracing::info!(supported = false, "card memory the CPU maps: taken away (ReBAR off, DARPER_GPU_UPLOAD=0)");
+                crate::nvapi::note_status("off (ReBAR off in F1, DARPER_GPU_UPLOAD=0)");
+                return None;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -18068,6 +18314,11 @@ impl Host {
                 None
             }
         }))?;
+        // `DARPER_GPU_UPLOAD_MB`: held to a budget, for testing (`crate::barcap`).
+        let held = crate::barcap::committed(size);
+        if !crate::barcap::take(held) {
+            return None;
+        }
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -18135,10 +18386,12 @@ impl Host {
                         crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     }
                     note_buffer("mapped in the card's memory", b, size);
+                    crate::barcap::hang(b, held);
                 })?,
                 data.cast(),
             )),
             Err(e) => {
+                crate::barcap::give_back(held);
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
             }

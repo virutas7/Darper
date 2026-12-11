@@ -129,9 +129,10 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
     ];
-    for i in 0..mouse::CONTROLS.len() {
-        rows.push(ControlRow::Bind(i));
-    }
+    let profile = mouse::profile();
+    rows.extend(mouse::CONTROLS.iter().enumerate()
+        .filter(|(_, meta)| mouse::supports_binding(profile, meta.key))
+        .map(|(i, _)| ControlRow::Bind(i)));
     rows.push(ControlRow::ResetDefaults);
     rows
 }
@@ -207,11 +208,6 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
-}
-
 /// The console chosen for the next start (true: Series S).
 pub(super) fn series_s(s: &State) -> bool {
     match value(s, "console").as_deref() {
@@ -228,7 +224,7 @@ pub(super) fn console_fixed() -> bool {
 
 /// The see-through choices of the new look's background, in percent.
 pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
+/// Darper's: a fifth of the game shows through.
 pub(super) const SEE_DEFAULT: u8 = 20;
 
 /// How much of the game shows through the new look, in percent.
@@ -248,12 +244,6 @@ pub(super) fn switch_console(s: &mut State) {
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
-/// The other style, kept in its file.
-pub(super) fn switch_style(s: &mut State) {
-    let to = !classic(s);
-    set_value(s, "style", Some(if to { "classic" } else { "new" }));
-}
-
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     let target = match page {
@@ -264,16 +254,13 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page ends with the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }
 
-/// The menu's style as a row of the classic panel (not one of the options).
-const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
@@ -290,6 +277,19 @@ pub(super) fn index(pick: Pick) -> usize {
 
 pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
+}
+
+/// Starts listening for the key or mouse button to put on the control
+/// `control_idx` (of `mouse::CONTROLS`), as Enter on its row in the classic
+/// Controls tab does: the new look's KEY BINDINGS rows (Darper's).
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+}
+
+/// The control whose key is being listened for, if one is.
+pub(super) fn rebinding(s: &State) -> Option<usize> {
+    s.menu.rebind.map(|rb| rb.control_idx)
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
@@ -397,9 +397,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
     {
+        let mouse_down = super::look::rebind_mouse_down(s);
         if rb.wait_release {
             let _ = mouse::take_rebind_mouse_vk();
-            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() && !mouse_down {
                 rb.wait_release = false;
                 s.menu.rebind = Some(rb);
             }
@@ -533,6 +534,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
+    // The mouse on Darper's menu (the new look): clicks and the wheel.
+    if s.menu.open && super::look::mouse(s) {
+        show(s);
+    }
     true
 }
 
@@ -547,6 +552,9 @@ pub(super) fn close(s: &mut State) {
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
+    darper_gpu::overlay::dmenu::forget();
+    // IMPORT SAVE's and AUTO-DETECT's lists (UNDO lasts until F1 closes).
+    super::tools::close_list();
     s.menu.swallow = Some(Swallow::start(
         s.menu.held,
         s.menu.last_pad_buttons,
@@ -568,8 +576,10 @@ fn keep_cursor_in_view(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
-    if !classic(s) {
+    // Darper's look is the menu; the text panel is only what is painted when it cannot be.
+    if true {
         super::look::act_on(s, act);
+        super::look::settle_top(s);
         return;
     }
     let page = s.menu.page;
@@ -581,10 +591,6 @@ fn act_on(s: &mut State, act: u32) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
-    if o == STYLE_ROW && act & CONFIRM != 0 {
-        switch_style(s);
-        return;
-    }
     if o == EXPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::export(s));
         return;
@@ -1042,7 +1048,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; DARPER_CONTROLS=pad locks off).",
+            "Enable PC mouse & keyboard input and the mouse capture on a click; off by default (controllers still work; DARPER_CONTROLS=pad locks off).",
         ),
         ControlRow::Sensitivity => (
             "Mouse sensitivity",
@@ -1232,7 +1238,7 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
+    if super::look::show(s) {
         return;
     }
     show_classic(s);
@@ -1271,7 +1277,6 @@ fn show_classic(s: &State) {
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
-                STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
@@ -1330,7 +1335,6 @@ fn show_classic(s: &State) {
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        (None, Some(STYLE_ROW)) => wrap(darper_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&darper_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(darper_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),

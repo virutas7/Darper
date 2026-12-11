@@ -17,7 +17,9 @@ pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
+pub mod ime;
 pub mod kernel;
+pub mod icon;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
@@ -67,7 +69,9 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         xmem::module(),
         xsystem::module(),
     ];
-    if title_memory {
+    // (Also with the write-combined heap as card memory the CPU maps,
+    // `DARPER_REBAR_POOLS=1`: its release is ours to make.)
+    if title_memory || darper_gpu::rebar_pool::asked() {
         all.push(xmem::release_module());
     }
     all
@@ -79,7 +83,7 @@ pub(crate) fn trainer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         trainer_said(std::env::var_os("DARPER_TRAINER").as_deref())
-            || trainer_said(std::env::var_os("DARNER_TRAINER").as_deref())
+            || trainer_said(std::env::var_os("DARPER_TRAINER").as_deref())
     })
 }
 

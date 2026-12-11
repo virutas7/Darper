@@ -14,6 +14,10 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod dfont;
+pub mod display;
+pub mod dmenu;
+mod dstats;
 mod font;
 pub mod perf;
 mod painted;
@@ -144,15 +148,21 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]) and the middle of its top (`display::show_progress`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// Darper's frame-rate line, in the panels' corner (`display`).
+    Line = 3,
+    /// Darper's advisor (F2), at the top in the middle (`display`).
+    Advice = 4,
+    /// The start's notice, at the top in the middle (`display`).
+    Notice = 5,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 6] = [Place::Middle, Place::Corner, Place::Top, Place::Line, Place::Advice, Place::Notice];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +183,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -231,12 +241,6 @@ pub(crate) fn show_in_corner(panel: Panel) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
-}
-
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
 }
 
 /// Shows no panel at the top from the next present on.
@@ -720,7 +724,7 @@ pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
-/// buffer (after Darner's see-through pass, host/overlay.rs).
+/// buffer (after Darper's see-through pass, host/overlay.rs).
 mod blend {
     use std::sync::{Mutex, OnceLock};
 
@@ -945,7 +949,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -971,6 +975,7 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        crate::overlay::perf::OUTPUT.store(u64::from(width) << 32 | u64::from(height), std::sync::atomic::Ordering::Relaxed);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
@@ -1006,7 +1011,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Line | Place::Advice | Place::Notice => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1018,7 +1023,13 @@ mod copy {
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+                // No upload memory for the new picture this frame (the pool is shared with the
+                // title's streaming): the one drawn before is drawn again, and the new one is
+                // tried at the next present. Returning here left the panel out of that frame,
+                // and F3's panel vanished for a moment at random (2026-12-10).
+                let Some((resource, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height)) else {
+                    return if d.blend { blended(host, list, back, format, width, height, d, place) } else { copied(list, back, width, height, d, place) };
+                };
                 // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
                 unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1040,7 +1051,10 @@ mod copy {
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            // As above: no memory for the new picture, the one drawn before again.
+            let Some((resource, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height)) else {
+                return if d.blend { blended(host, list, back, format, width, height, d, place) } else { copied(list, back, width, height, d, place) };
+            };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1061,6 +1075,11 @@ mod copy {
         if d.blend {
             return blended(host, list, back, format, width, height, d, place);
         }
+        copied(list, back, width, height, d, place)
+    }
+
+    /// The picture in `d`, copied onto the back buffer at its place.
+    fn copied(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, width: u32, height: u32, d: &Drawn, place: Place) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         let inset = d.inset;
@@ -1071,6 +1090,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Line | Place::Advice | Place::Notice => super::display::at(place, (f.Width, f.Height), (width, height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1109,6 +1129,7 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Top | Place::Line | Place::Advice | Place::Notice => super::display::at(place, (f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

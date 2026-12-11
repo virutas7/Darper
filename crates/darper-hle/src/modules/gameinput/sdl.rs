@@ -138,6 +138,22 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
+    get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
+    get_gamepad_product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
+}
+
+/// Why a pad SDL lists is left out, if it is: F1 > Controls' STADIA
+/// CONTROLLER (`DARPER_HID_PADS=0`) and OTHER CONTROLLERS
+/// (`DARPER_GENERIC_PADS=0`), as where XInput reads the pads
+/// (`super::stadia`, `super::generic`). `kind` is SDL's `SDL_GamepadType`:
+/// 2 and 3 the Xbox pads, 4 to 6 the PlayStation ones; any other is an
+/// other controller.
+fn left_out(kind: c_int, vendor: u16, product: u16, generic: bool, stadia: bool) -> Option<&'static str> {
+    if super::stadia::is_stadia_ids(vendor, product) {
+        return (!stadia).then_some("DARPER_HID_PADS=0");
+    }
+    (!generic && !(2..=6).contains(&kind)).then_some("DARPER_GENERIC_PADS=0")
 }
 
 impl Api {
@@ -465,6 +481,19 @@ impl Thread<'_> {
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
                 return;
             };
+            // SAFETY: an id SDL listed; plain queries.
+            let (kind, vendor, product) = unsafe {
+                (
+                    (self.api.get_gamepad_type_for_id)(id),
+                    (self.api.get_gamepad_vendor_for_id)(id),
+                    (self.api.get_gamepad_product_for_id)(id),
+                )
+            };
+            if let Some(why) = left_out(kind, vendor, product, super::generic::enabled(), super::stadia::wanted()) {
+                tracing::info!(id, "host pads: {vendor:04X}:{product:04X} left out ({why})");
+                self.refused.push(id);
+                continue;
+            }
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
             if gamepad.is_null() {
@@ -588,6 +617,22 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f1_leaves_out_other_controllers_and_the_stadia_controller() {
+        // Xbox 360, Xbox One, PS3, PS4, PS5: never left out.
+        for kind in 2..=6 {
+            assert_eq!(left_out(kind, 0x045E, 0x0B13, false, false), None);
+        }
+        // Unknown, standard, Switch Pro: other controllers.
+        for kind in [0, 1, 7] {
+            assert_eq!(left_out(kind, 0x057E, 0x2009, true, false), None);
+            assert_eq!(left_out(kind, 0x057E, 0x2009, false, true), Some("DARPER_GENERIC_PADS=0"));
+        }
+        // The Stadia controller follows its own row, whatever the other.
+        assert_eq!(left_out(1, 0x18D1, 0x9400, false, true), None);
+        assert_eq!(left_out(1, 0x18D1, 0x9400, true, false), Some("DARPER_HID_PADS=0"));
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

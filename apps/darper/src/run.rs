@@ -32,17 +32,16 @@ pub fn run(
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = darper_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let title = title_of(exe);
+    let settings = title_settings(&cfg, &title);
     let keep = darper_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("DARPER_KEEP_GRAPHICS_PIPELINES");
-    darper_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
-        keep_env.as_deref(),
-        keep.as_deref(),
-    ));
+    // (Darper's F1 > Memory > Free idle pipelines is this release: its
+    // `DARPER_PIPELINE_RELEASE=0` keeps them, `pipelines_released`.)
+    let release = std::env::var("DARPER_PIPELINE_RELEASE").ok();
+    darper_hle::modules::d3d12x::configure_graphics_pipeline_residency(
+        keep_graphics_pipelines(keep_env.as_deref(), keep.as_deref()) || !pipelines_released(release.as_deref()),
+    );
     let images = cfg.cache_subdir("images")?;
     darper_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
@@ -87,12 +86,30 @@ pub fn run(
     darper_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     darper_hle::modules::files::mount_at('T', &temp);
+    // F1's IMPORT SAVE staged a save: put in place before the title reads its storage
+    // (`darper_hle::save_share`); EXPORT and IMPORT use the data and `Saves` folders.
+    if let Some(data) = storage.parent()
+        && let Some(line) = darper_hle::save_share::start(data, title_dir)
+    {
+        println!("saves          {line}");
+    }
     darper_hle::runtime::set_title(darper_hle::runtime::Title { storage, ..title });
+    // The first start offers auto-detect's picks for this PC, once (F1 > Tools > AUTO-DETECT
+    // runs it again), before the console and the settings are read.
+    if console.is_none() {
+        darper_hle::settings::first_start_auto_detect(&darper_hle::runtime::title().settings_file());
+    }
     // The command line's console, else the one chosen in the settings menu
-    // (kept beside the settings file), else Series X.
+    // (kept beside the settings file), else Darper's choice by the card: a
+    // Series S on a card of 8 GB or less, else a Series X
+    // (`darper_gpu::smallcard`).
     let chosen = darper_hle::settings::chosen_console(&darper_hle::runtime::title().settings_file());
     darper_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let console = console.unwrap_or_else(|| match chosen {
+        Some(true) => Console::SeriesS,
+        Some(false) => Console::SeriesX,
+        None => console_by_card(),
+    });
     darper_hle::console::set(match console {
         Console::SeriesX => darper_hle::console::Console::SeriesX,
         Console::SeriesS => darper_hle::console::Console::SeriesS,
@@ -196,7 +213,9 @@ pub fn run(
     darper_hle::settings::load(darper_hle::runtime::title().settings_file());
     if let Some(res) = darper_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        // F1 > Picture > Aspect ratio on the Series X 2560x1440 picture (`crate::picture`).
+        let res = crate::picture::with_aspect(res, series_s);
+        if crate::picture::native_profile(res) {
             let legacy = if darper_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = darper_hle::modules::d3d12x::selected_virtual_size(res)
@@ -245,6 +264,8 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    // The scene at the 2560x1440 output's full size with the title's own upscaler (`native_1440p`).
+    crate::native_1440p::install(&hash, image.base(), matches!(console, Console::SeriesX));
     if darper_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = darper_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = darper_core::NATIVE_OUTPUT.get()
@@ -258,6 +279,15 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // `DARPER_RECORD_GUARD=0` (on by default; F1 > Advanced): the title's record
+    // sets kept from passing their 16-bit capacity (`record_guard`).
+    crate::record_guard::install(&hash, image.base());
+    // F1 > Screen effects: aim and speed vignette, lens flare, weather (`crate::picture`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe {
+        crate::picture::title_patches(image.base(), image.info().size_of_image as usize)
+    };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { darper_hle::mapmouse::install(image.base()) };
@@ -288,6 +318,20 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // The screen stays on while the title runs (`DARPER_KEEP_AWAKE=0`: the power
+    // plan's own timeout): the pad's input reaches the title through GameInput's
+    // synthetic pad, which the system's activity timer never counts.
+    let _awake = if darper_hle::awake::asked() {
+        let held = darper_hle::awake::hold();
+        println!(
+            "display        {}",
+            if held.is_some() { "the screen stays on while the title runs" } else { "the screen could not be held on: the power plan's timeouts apply" }
+        );
+        held
+    } else {
+        println!("display        the power plan's own screen timeout (DARPER_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, darper_hle::modules::placement::title_thread)? };
@@ -297,6 +341,28 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// The title beside `exe`, from its manifest (a missing one leaves id 0 and no
+/// storage quota).
+fn title_of(exe: &Path) -> darper_hle::runtime::Title {
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    darper_hle::runtime::Title::from_manifest(&manifest)
+}
+
+/// The title's settings file (`settings.ini` in its data folder).
+fn title_settings(cfg: &darper_core::Config, title: &darper_hle::runtime::Title) -> std::path::PathBuf {
+    cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini")
+}
+
+/// The folder a run of the title at `exe` keeps its pipelines in
+/// ([`pipelines_dir`]), for the preloader (`crate::preload`); without `exe`,
+/// `DARPER_PIPELINE_CACHE_DIR`, else the cache's `pipelines`.
+pub(crate) fn pipelines_for(exe: Option<&Path>) -> Result<std::path::PathBuf> {
+    let cfg = darper_core::Config::load()?;
+    let settings = exe.map_or_else(std::path::PathBuf::new, |exe| title_settings(&cfg, &title_of(exe)));
+    pipelines_dir(&cfg, &settings)
 }
 
 /// The folder compiled pipelines are kept in: `DARPER_PIPELINE_CACHE_DIR`,
@@ -352,6 +418,23 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             false
         }
     }
+}
+
+/// Darper's `DARPER_PIPELINE_RELEASE` (F1 > Memory > Free idle pipelines): on
+/// unless `0`. Off keeps every graphics pipeline made ahead, as
+/// `DARPER_KEEP_GRAPHICS_PIPELINES=1` does: the same release, the base's.
+fn pipelines_released(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+#[cfg(test)]
+#[test]
+fn darpers_pipeline_release_is_on_unless_0() {
+    assert!(pipelines_released(None));
+    assert!(pipelines_released(Some("1")));
+    assert!(pipelines_released(Some("")));
+    assert!(!pipelines_released(Some("0")));
+    assert!(!pipelines_released(Some(" 0 ")));
 }
 
 #[cfg(test)]
@@ -512,7 +595,7 @@ fn dlss(hash: &str, image: &darper_loader::LoadedImage) -> Result<()> {
 /// has neither, and then no upscaler or frame generation of the layer's.
 fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
     (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
-        "neither an fsr nor a dlss folder is beside darper.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+        "neither an fsr nor a dlss folder is beside darper.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install); `darper get-dlss` and `darper get-fsr` fetch NVIDIA's and AMD's files from their own GitHub",
     )
 }
 
@@ -866,22 +949,120 @@ mod prompt_style_tests {
     }
 }
 
+/// Whether F1's ReBAR row, saved as `saved` (none: never chosen), keeps
+/// ReBAR off: anything but `1`, as Darper ships it.
+fn rebar_off(saved: Option<&str>) -> bool {
+    saved.map(str::trim) != Some("1")
+}
+
+#[cfg(test)]
+#[test]
+fn rebar_is_off_until_the_player_turns_it_on() {
+    assert!(rebar_off(None));
+    assert!(rebar_off(Some("0")));
+    assert!(!rebar_off(Some("1")));
+    assert!(!rebar_off(Some(" 1 ")));
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `darper_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let Ok(cfg) = darper_core::Config::load() else { return (stream, card) };
+/// F1 > Controls' rows from Darper (`darper_hle::settings`' start options),
+/// each to its variable for this start unless the environment set it: MOUSE
+/// CAPTURE, DIRECT MOUSE AIM, MAP KEY SPEED, ENGLISH KEYBOARD, OTHER
+/// CONTROLLERS and STADIA CONTROLLER. Then CONTROLS' DUALSENSE (NATIVE),
+/// from the menu or the environment: pads only, the PlayStation pads read
+/// beside XInput's and their prompts, unless those are set.
+fn controls_choices(value: &dyn Fn(&str) -> Option<String>) {
+    let set = |var: &'static str, to: &str, by_menu: bool| {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var(var, to) };
+        if by_menu {
+            darper_hle::settings::set_by_menu(var);
+        }
+        println!("settings       menu: {var}={to}");
+    };
+    for (_, var, to) in controls_menu_vars(value) {
+        if std::env::var_os(var).is_none() {
+            set(var, &to, true);
+        }
+    }
+    if std::env::var("DARPER_CONTROLS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("dualsense")) {
+        for (var, to) in [("DARPER_DUALSENSE", "1"), ("DARPER_PROMPTS", "playstation")] {
+            if std::env::var_os(var).is_none() {
+                set(var, to, false);
+            }
+        }
+    }
+}
+
+/// [`controls_choices`]' variables from the menu's values (`value`): those
+/// that differ from the default.
+fn controls_menu_vars(value: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
+    let rows: [(&str, &'static str, fn(&str) -> Option<String>); 11] = [
+        ("mouse_capture", "DARPER_MOUSE_CAPTURE", |v| (v == "0").then(|| "0".to_owned())),
+        ("menu_mouse", "DARPER_MENU_MOUSE", |v| (v == "0").then(|| "0".to_owned())),
+        ("bindings_only", "DARPER_BINDINGS_ONLY", |v| (v == "1").then(|| "1".to_owned())),
+        ("wheel_hold", "DARPER_WHEEL_HOLD", |v| (v == "1").then(|| "1".to_owned())),
+        ("wheel_sensitivity", "DARPER_WHEEL_SENS", |v| v.parse::<f32>().ok()
+            .filter(|f| *f != 0.008 && (0.0005..=0.1).contains(f)).map(|_| v.to_owned())),
+        ("map_drag_sensitivity", "DARPER_MAP_DRAG_SENS", |v| v.parse::<f32>().ok()
+            .filter(|f| *f != 2.5 && (0.05..=50.0).contains(f)).map(|_| v.to_owned())),
+        ("native_mouse", "DARPER_NATIVE_MOUSE", |v| (v == "0").then(|| "0".to_owned())),
+        ("map_key_speed", "DARPER_KEY_STICK_MENU", |v| {
+            darper_hle::settings::MAP_KEY_SPEEDS.iter().map(|(s, _)| *s).find(|s| !s.is_empty() && *s == v).map(str::to_owned)
+        }),
+        ("english_keyboard", "DARPER_IME_ENGLISH", |v| (v == "1").then(|| "1".to_owned())),
+        ("generic_pads", "DARPER_GENERIC_PADS", |v| (v == "0").then(|| "0".to_owned())),
+        ("hid_pads", "DARPER_HID_PADS", |v| (v == "0").then(|| "0".to_owned())),
+    ];
+    rows.iter().filter_map(|&(key, var, to)| Some((key, var, to(&value(key)?)?))).collect()
+}
+
+/// The title's settings file (`settings.ini` beside its storage folder in the data folder),
+/// whose options the menu writes; `None` without a data folder.
+pub(crate) fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
+    let cfg = darper_core::Config::load().ok()?;
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = darper_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+    Some(storage.with_file_name("settings.ini"))
+}
+
+/// Apply the title settings used by the preload before selecting a device or
+/// computing the translator fingerprint. The pipeline workers inherit them.
+pub(crate) fn preload_menu_choices(settings: &Path) {
+    let value = |key: &str| darper_hle::settings::menu_value(settings, key);
+    darper_hle::settings::lighting_choices(settings);
+    crate::picture::menu_choices(&value);
+    let mut vars = darper_hle::settings::advanced_start_vars(&value);
+    if let Some(count) = value("preload_workers").and_then(|kept| {
+        darper_hle::settings::PRELOAD_WORKERS.iter().map(|(count, _)| *count).find(|count| !count.is_empty() && *count == kept)
+    }) {
+        vars.push(("DARPER_PRELOAD_JOBS", count));
+    }
+    for (var, to) in vars {
+        if std::env::var_os(var).is_some() {
+            continue;
+        }
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var(var, to) };
+        darper_hle::settings::set_by_menu(var);
+        println!("settings       menu: {var}={to}");
+    }
+}
+
+pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let Some(settings) = settings_file(exe) else { return (stream, card) };
     let value = |key: &str| darper_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    preload_menu_choices(&settings);
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 24] = [
         ("controls", "DARPER_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
+            "dualsense" => Some("dualsense"),
             _ => None,
         }),
         ("prompts", "DARPER_PROMPTS", |v| match v {
@@ -934,6 +1115,30 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "DARPER_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "DARPER_STRETCH", |v| (v == "1").then_some("1")),
+        ("dlss_preset", "DARPER_DLSS_PRESET", |v| match v {
+            "k" => Some("K"),
+            "j" => Some("J"),
+            "m" => Some("M"),
+            "l" => Some("L"),
+            _ => None,
+        }),
+        ("hdr", "DARPER_HDR", |v| (v == "1").then_some("1")),
+        ("map_drag_invert", "DARPER_MAP_DRAG_INVERT", |v| (v == "1").then_some("1")),
+        ("skip_intro", "DARPER_SKIP_BINK", |v| match v {
+            "1" => Some("1"),
+            "all" => Some("all"),
+            _ => None,
+        }),
+        ("dark_title", "DARPER_DARK_TITLE", |v| match v {
+            "1" => Some("1"),
+            "0" => Some("0"),
+            _ => None,
+        }),
+        ("dualsense", "DARPER_DUALSENSE", |v| match v {
+            "1" => Some("1"),
+            "0" => Some("0"),
+            _ => None,
+        }),
         ("display_mode", "DARPER_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "DARPER_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
@@ -986,15 +1191,126 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
+    // F1 > Frame generation and Display and info: Darper's rows the base had not.
+    crate::display_rows::apply(&value, &settings);
+    controls_choices(&value);
+    // F1 ReBAR (Darper's default: off until the player turns it on). Off, the
+    // layer makes no card memory the CPU maps (`DARPER_GPU_UPLOAD=0`).
+    if std::env::var_os("DARPER_GPU_UPLOAD").is_none() && rebar_off(value("rebar").as_deref()) {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("DARPER_GPU_UPLOAD", "0") };
+        darper_hle::settings::set_by_menu("DARPER_GPU_UPLOAD");
+        println!("settings       menu: DARPER_GPU_UPLOAD=0 (ReBAR off; on in F1 > Memory)");
+    }
+    // F1 > Memory's rows Darper had (`memory_choice`), where the environment sets none.
+    for (key, var) in MEMORY_ROWS {
+        if std::env::var_os(var).is_some() {
+            continue;
+        }
+        if let Some(to) = value(key).as_deref().and_then(|v| memory_choice(key, v)) {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(var, to) };
+            darper_hle::settings::set_by_menu(var);
+            println!("settings       menu: {var}={to}");
+        }
+    }
+    // Darper's `DARPER_TEXTURE_QUALITY` sets F1 > Memory > Texture quality,
+    // which is the base's texture detail (`DARPER_TEXTURE_DETAIL`, levels down).
+    if std::env::var_os("DARPER_TEXTURE_DETAIL").is_none()
+        && let Some(levels) = texture_quality_levels(std::env::var("DARPER_TEXTURE_QUALITY").ok().as_deref())
+    {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("DARPER_TEXTURE_DETAIL", levels) };
+        println!("settings       DARPER_TEXTURE_QUALITY: DARPER_TEXTURE_DETAIL={levels}");
+    }
+
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+    // The card's budget: the command line's, else Darper's `DARPER_VRAM_BUDGET_MB`
+    // (at least 2048), else F1 > Memory > VRAM limit.
+    let vram = darper_gpu::smallcard::vram_budget_mb(std::env::var("DARPER_VRAM_BUDGET_MB").ok().as_deref());
+    (stream.or_else(|| budget("stream_budget")), card.or(vram).or_else(|| budget("card_budget")))
+}
+
+/// Darper's `DARPER_TEXTURE_QUALITY` as the base's texture detail, levels
+/// down: `full` 0, `high`, `medium` and `half` 1, `low` 2 (Darper cut by
+/// texture size; the base drops every streamed texture alike).
+fn texture_quality_levels(value: Option<&str>) -> Option<&'static str> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "full" => Some("0"),
+        "high" | "medium" | "half" => Some("1"),
+        "low" => Some("2"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn darpers_texture_quality_maps_to_levels_down() {
+    assert_eq!(texture_quality_levels(None), None);
+    assert_eq!(texture_quality_levels(Some("")), None);
+    assert_eq!(texture_quality_levels(Some("Full")), Some("0"));
+    assert_eq!(texture_quality_levels(Some("high")), Some("1"));
+    assert_eq!(texture_quality_levels(Some("half")), Some("1"));
+    assert_eq!(texture_quality_levels(Some(" low ")), Some("2"));
+}
+
+/// F1 > Memory's start rows from Darper and the variable each sets
+/// (`darper_hle::settings` `extra::STARTS`).
+const MEMORY_ROWS: [(&str, &str); 5] = [
+    ("wc_no_back", "DARPER_WC_NO_BACK"),
+    ("texture_no_wait", "DARPER_TEXTURE_NO_WAIT"),
+    ("ram_trim", "DARPER_RAM_TRIM"),
+    ("pipeline_release", "DARPER_PIPELINE_RELEASE"),
+    ("audio_heap_lock", "DARPER_AUDIO_HEAP_LOCK"),
+];
+
+/// The variable's value for F1 > Memory's row `key` kept as `kept`; `None`
+/// for the default (nothing set: the layer's default is Darper's).
+fn memory_choice(key: &str, kept: &str) -> Option<&'static str> {
+    match (key, kept.trim()) {
+        ("wc_no_back" | "texture_no_wait" | "pipeline_release", "0") => Some("0"),
+        ("ram_trim", "soft") => Some("soft"),
+        ("ram_trim", "whole") => Some("whole"),
+        ("ram_trim", "off") => Some("off"),
+        ("audio_heap_lock", "1") => Some("1"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn memory_rows_set_only_what_differs_from_darpers_defaults() {
+    assert_eq!(memory_choice("wc_no_back", "0"), Some("0"));
+    assert_eq!(memory_choice("wc_no_back", "1"), None);
+    assert_eq!(memory_choice("texture_no_wait", "0"), Some("0"));
+    assert_eq!(memory_choice("pipeline_release", " 0 "), Some("0"));
+    assert_eq!(memory_choice("ram_trim", "driver-cache"), None);
+    assert_eq!(memory_choice("ram_trim", "soft"), Some("soft"));
+    assert_eq!(memory_choice("ram_trim", "whole"), Some("whole"));
+    assert_eq!(memory_choice("ram_trim", "off"), Some("off"));
+    assert_eq!(memory_choice("audio_heap_lock", "1"), Some("1"));
+    assert_eq!(memory_choice("audio_heap_lock", "0"), None);
+    assert_eq!(memory_choice("unknown", "1"), None);
+}
+
+/// A start that names no console: Darper's Series S profile on a card of 8 GB
+/// or less, else a Series X (`darper_gpu::smallcard`).
+fn console_by_card() -> Console {
+    let (series_s, mb) = darper_gpu::smallcard::console_for_card();
+    match mb {
+        Some(mb) if series_s => {
+            println!("console        Series S: the card has {mb} MB, 8 GB or less (F1 > Picture > Console chooses another)");
+            Console::SeriesS
+        }
+        _ => Console::SeriesX,
+    }
 }
 /// `DARPER_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); darper
 /// feeds the heartbeat while a draw waits for its pipeline, but a stall
 /// elsewhere (stream-in, a long driver call) still trips it. In
-/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// Darper every run on an RTX 5060 Laptop that ended at
 /// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
 /// set again every half second, as the title may clear it while it starts.
 /// Off by default: with it a real hang stays a hang instead of ending.
@@ -1050,6 +1366,56 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod controls_menu_tests {
+    use super::controls_menu_vars;
+
+    #[test]
+    fn only_values_off_the_default_become_variables() {
+        let kept = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned())
+        };
+        assert!(controls_menu_vars(&kept(&[])).is_empty());
+        let all = kept(&[
+            ("mouse_capture", "0"),
+            ("menu_mouse", "0"),
+            ("bindings_only", "1"),
+            ("wheel_hold", "1"),
+            ("wheel_sensitivity", "0.012"),
+            ("map_drag_sensitivity", "5"),
+            ("native_mouse", "0"),
+            ("map_key_speed", "0.25"),
+            ("english_keyboard", "1"),
+            ("generic_pads", "0"),
+            ("hid_pads", "0"),
+        ]);
+        let vars: Vec<(&str, String)> = controls_menu_vars(&all).into_iter().map(|(_, var, to)| (var, to)).collect();
+        assert_eq!(
+            vars,
+            [
+                ("DARPER_MOUSE_CAPTURE", "0".to_owned()),
+                ("DARPER_MENU_MOUSE", "0".to_owned()),
+                ("DARPER_BINDINGS_ONLY", "1".to_owned()),
+                ("DARPER_WHEEL_HOLD", "1".to_owned()),
+                ("DARPER_WHEEL_SENS", "0.012".to_owned()),
+                ("DARPER_MAP_DRAG_SENS", "5".to_owned()),
+                ("DARPER_NATIVE_MOUSE", "0".to_owned()),
+                ("DARPER_KEY_STICK_MENU", "0.25".to_owned()),
+                ("DARPER_IME_ENGLISH", "1".to_owned()),
+                ("DARPER_GENERIC_PADS", "0".to_owned()),
+                ("DARPER_HID_PADS", "0".to_owned()),
+            ]
+        );
+        // The defaults, and values the rows do not have, set nothing.
+        let defaults = kept(&[
+            ("mouse_capture", "1"), ("map_key_speed", "9"), ("english_keyboard", "0"), ("hid_pads", "1"),
+            ("menu_mouse", "1"), ("bindings_only", "0"), ("wheel_hold", "0"),
+            ("wheel_sensitivity", "0.008"), ("map_drag_sensitivity", "2.5"),
+        ]);
+        assert!(controls_menu_vars(&defaults).is_empty());
     }
 }
 

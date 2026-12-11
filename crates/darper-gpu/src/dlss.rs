@@ -315,6 +315,14 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
+/// Whether DLSS, FSR or DittoSR is to answer the title's upscaler as things
+/// stand at the start, without telling the title anything (unlike
+/// [`answers`], nothing is taken): for the start's choice of the title's own
+/// scene size (`apps/darper` `native_1440p`). After the upscalers' prepare.
+pub fn layer_upscaler_chosen() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
@@ -828,16 +836,44 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`DARPER_DLSS_PATH`), or `dlss\` beside `darper.exe` if present:
-/// NGX looks for its models there after the program's own folder.
-pub(crate) fn model_folder() -> Option<String> {
-    folder_of(std::env::var("DARPER_DLSS_PATH").ok()).or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("dlss")))
-            .filter(|d| d.is_dir())
-            .map(|d| d.display().to_string())
-    })
+/// The model folder: NGX looks for its models there after the program's own folder. The one
+/// `DARPER_DLSS_PATH` names; else the folder `darper get-dlss` filled, once that fetch finished
+/// (`crate::fetched`); else `dlss\` beside `darper.exe` if present. The fetched folder comes
+/// before `dlss\` as at Darper's start: a `dlss\` folder holding `nvngx_dlss.dll` alone (copied
+/// by hand) otherwise hid the fetched `nvngx_dlssg.dll`, and frame generation took the driver's
+/// older one.
+pub fn model_folder() -> Option<String> {
+    model_folder_from(
+        std::env::var("DARPER_DLSS_PATH").ok(),
+        crate::fetched::nvidia(),
+        crate::fetched::beside_exe("dlss"),
+    )
+}
+
+/// [`model_folder`] of what is named (`DARPER_DLSS_PATH`'s value), the fetched folder (only
+/// given when its fetch finished) and the folder beside the program (used if it is there).
+fn model_folder_from(named: Option<String>, fetched: Option<std::path::PathBuf>, beside: Option<std::path::PathBuf>) -> Option<String> {
+    folder_of(named)
+        .or_else(|| fetched.map(|d| d.display().to_string()))
+        .or_else(|| beside.filter(|d| d.is_dir()).map(|d| d.display().to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn the_model_folder_is_the_named_then_the_fetched_then_the_one_beside() {
+    let root = crate::fetched::tests::scratch("model-folder");
+    let beside = root.join("dlss");
+    let fetched = root.join("fetched");
+    let shown = |p: &std::path::Path| Some(p.display().to_string());
+    assert_eq!(model_folder_from(None, None, Some(beside.clone())), None, "no dlss folder there");
+    std::fs::create_dir_all(&beside).unwrap();
+    assert_eq!(model_folder_from(None, None, Some(beside.clone())), shown(&beside));
+    assert_eq!(model_folder_from(Some(" ".to_owned()), Some(fetched.clone()), Some(beside.clone())), shown(&fetched));
+    assert_eq!(
+        model_folder_from(Some(r"C:\named".to_owned()), Some(fetched.clone()), Some(beside.clone())).as_deref(),
+        Some(r"C:\named")
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The folder a variable of the value `value` names: none where it is not
@@ -1029,7 +1065,7 @@ pub fn prepare() -> Result<String, String> {
             "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
              model folder {})",
             init_result_text(init_result),
-            model.as_deref().unwrap_or("none: DARPER_DLSS_PATH unset")
+            model.as_deref().unwrap_or("none: DARPER_DLSS_PATH unset, no download (`darper get-dlss`), no dlss folder beside darper.exe")
         ));
     }
     let preset = preset();
@@ -1711,11 +1747,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
-            if made_here {
+            // NGX took no feature at these sizes: a plain stretch keeps the
+            // picture moving instead of the output's last frame.
+            // SAFETY: host copies alive through the recording.
+            let fell_back = unsafe {
+                match (ID3D12Resource::from_raw_borrowed(&color), ID3D12Resource::from_raw_borrowed(&out)) {
+                    (Some(c), Some(o)) => crate::upscale_fallback::instead_of_dlss(&list.list, c, render, o, upscale),
+                    _ => false,
+                }
+            };
+            if made_here || fell_back {
                 // A failed creation may have set heaps, a root signature or
-                // a pipeline of NGX's: the title's next draw sets its own.
+                // a pipeline of NGX's, and the stretch sets its own: the
+                // title's next draw sets its own.
                 state.after_foreign(list);
                 crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+            }
+            if fell_back {
+                code = FFX_OK;
             }
             return;
         };

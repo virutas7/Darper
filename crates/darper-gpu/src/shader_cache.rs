@@ -94,6 +94,12 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// This translator with its settings ([`build`]), as hex digits: what the
+/// preload's quarantine of pipelines goes by (`pipeline::preload::fingerprint`).
+pub fn translator_id() -> String {
+    blake3::Hash::from_bytes(*build()).to_hex().to_string()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -114,6 +120,10 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    // F1's screen effects left out of this program, if any (`darper_shader::emit::postfx_strips_for`):
+    // its translation is made so, and kept under a key of its own.
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| darper_shader::emit::with_postfx_strips(strips, || translate(c));
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -121,12 +131,25 @@ fn translation(
             build(),
             darper_shader::emit::host_uses_wave32(),
             darper_shader::emit::differs_by_diagnostics(container),
-            &darper_shader::emit::rules_for(container),
+            &darper_shader::emit::postfx_key(darper_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
     }
+}
+
+/// Which of the screen effects F1 leaves out (`DARPER_NO_VIGNETTE`,
+/// `DARPER_NO_SCREEN_OVERLAY`, `DARPER_NO_SCREEN_GRADIENT`, `DARPER_NO_DOF`)
+/// change the program of `container`; said once in the log when any is asked.
+fn postfx_strips(container: &[u8]) -> darper_shader::emit::Strips {
+    let asked = darper_shader::emit::postfx_asked();
+    if !asked.any() {
+        return asked;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?asked, "screen effects left out of the translations that have them (F1 > Screen effects)"));
+    darper_shader::emit::postfx_strips_for(container, asked)
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,

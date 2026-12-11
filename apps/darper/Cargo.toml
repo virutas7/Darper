@@ -25,7 +25,7 @@ clap.workspace = true
 walkdir.workspace = true
 darper-tracy.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
@@ -44,6 +44,10 @@ tracy = ["darper-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`darper-gpu` `aftermath.rs`, `DARPER_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["darper-hle/aftermath"]
+# The benchmark kit's remote block (`DARPER_REMOTE`), a benchmark tool through which
+# an outside program reads and writes the game's state. Off by default; never in a
+# release build.
+bench-remote = ["darper-hle/bench-remote"]
 
 [lints]
 workspace = true

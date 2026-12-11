@@ -5,8 +5,11 @@
 
 mod advisor;
 mod agility;
+mod bare_start;
+mod bundled_shaders;
 mod census;
 mod copyback;
+mod display_rows;
 mod header;
 mod heap_events;
 mod hooks;
@@ -15,13 +18,25 @@ mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
+mod native_1440p;
 #[cfg(windows)]
 mod nvprofile;
+mod picture;
+mod play_log;
 mod pieces;
+mod preload;
+mod preload_gate;
+#[cfg(windows)]
+mod preload_ui;
+mod preload_resume;
+mod preload_scope;
+mod record_guard;
 mod run;
+mod sdk_offer;
 mod shader;
 mod subrender;
 mod translate;
+mod update_check;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -169,6 +184,44 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Preload shaders: translate every shader earlier runs listed and build their pipelines
+    /// ahead of the game, so it loads them instead of making them while it is played.
+    Preload {
+        /// The title's executable (use its pipeline folder and preload settings). Without it,
+        /// `DARPER_PIPELINE_CACHE_DIR`, else the cache's `pipelines`.
+        exe: Option<PathBuf>,
+        /// Worker threads and processes (default: each step's own; `DARPER_PRELOAD_JOBS`).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+        /// Only the pipelines earlier runs drew with, and every compute pipeline.
+        #[arg(long, conflicts_with = "all")]
+        used: bool,
+        /// Every listed pipeline.
+        #[arg(long)]
+        all: bool,
+        /// Write the mark of a finished preload whatever the scope (the start's own preload).
+        #[arg(long, hide = true)]
+        record: bool,
+        /// A child process: the list's numbers of the pipelines it makes.
+        #[arg(long, hide = true, requires = "dir", conflicts_with_all = ["exe", "used", "all", "record"])]
+        these: Option<String>,
+        /// A child process: the pipelines' folder.
+        #[arg(long, hide = true, requires = "these")]
+        dir: Option<PathBuf>,
+    },
+    /// Delete the shaders and pipelines made so far (the next start makes them again).
+    ClearShaders {
+        /// The title's executable (its settings may name the pipelines' folder).
+        exe: Option<PathBuf>,
+    },
+    /// Fetch NVIDIA's DLSS, DLSS frame generation and Streamline files from NVIDIA's GitHub
+    /// (about 70 MB, signatures checked) to where darper looks for them
+    /// (`<Darper folder>\nvidia-sdk`).
+    GetDlss,
+    /// Fetch AMD's FSR upscaling and frame generation files from AMD's GitHub (about 85 MB,
+    /// checked against the tested copies) to where darper looks for them
+    /// (`<Darper folder>\amd-fidelityfx`).
+    GetFsr,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -213,11 +266,54 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Started with nothing after its name (a double click): the game (`bare_start`).
+    let given: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let bare = given.len() == 1;
+    let args = if bare {
+        match bare_start::play_args(&given[0]) {
+            Ok(args) => args,
+            Err(text) => {
+                bare_start::say_and_hold(&text);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        given
+    };
+    let result = start(args);
+    if bare && let Err(e) = &result {
+        bare_start::say_and_hold(&format!("{e:?}"));
+    }
+    result
+}
+
+/// The program's work for the command line `args` (the program's name first).
+fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
+    // The folders picked in F1 (Tools) into the environment, and their files moved the first
+    // start after a pick (`darper_core::folders`), before anything reads them or starts a thread.
+    // Not for help, nor for F1's log zip, which runs beside the game and must move nothing.
+    let asks_help = args.iter().skip(1).any(|a| matches!(a.to_str(), Some("-h" | "--help" | "-V" | "--version" | "help" | "zip-logs")));
+    // SAFETY: no other thread yet.
+    let folder_lines = if asks_help { Vec::new() } else { unsafe { darper_core::folders::apply() } };
+    // A game run's console output also goes to logs\darper-play-*.log (SAFETY: no other thread yet).
+    let play_log = if args.get(1).is_some_and(|a| a == "run") { unsafe { play_log::start() } } else { None };
     agility::choose();
+    // The compiled replacement shaders this exe carries, written out where no
+    // `shader-replace` folder is beside it (SAFETY: still no other thread).
+    let bundled = if asks_help { None } else { unsafe { bundled_shaders::ensure() } };
     darper_core::logging::init();
+    if let Some(log) = &play_log {
+        println!("log            {}", log.display());
+    }
+    if let Some(line) = bundled {
+        println!("shaders        {line}");
+    }
+    for line in &folder_lines {
+        println!("folders        {line}");
+    }
     darper_tracy::thread_name("darper-main");
     darper_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(args);
     darper_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -276,9 +372,23 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             let read: Option<(Option<u32>, bool)> = None;
             darper_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            // NVIDIA's and AMD's files this start would use and lacks, offered once (Darper's
+            // start), before the menu's choices prepare anything from their folders.
+            if execute {
+                sdk_offer::at_start(&exe);
+            }
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            // A newer release out? Asked in the background (the menu's switches are set now).
+            if execute {
+                update_check::start();
+            }
+            // Darper's preloader, before the title (the menu's settings are in the environment
+            // now, and the preload's process inherits them).
+            if execute {
+                preload::start::before_run(&exe);
+            }
             if let Some(host) = host {
                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);
@@ -296,6 +406,13 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::Preload { exe, jobs, used, all, record, these, dir } => match these {
+            Some(these) => preload::child_process(&preload::child_dir(dir)?, &these),
+            None => preload::run(exe.as_deref(), jobs.map(std::num::NonZeroUsize::get), used, all, record),
+        },
+        Command::ClearShaders { exe } => preload::start::clear_shaders(exe.as_deref()),
+        Command::GetDlss => sdk_offer::get_dlss(),
+        Command::GetFsr => sdk_offer::get_fsr(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             if remove {
@@ -444,6 +561,22 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn preload_takes_a_scope_and_hides_its_child_arguments() {
+    assert!(Cli::try_parse_from(["darper", "preload"]).is_ok());
+    assert!(Cli::try_parse_from(["darper", "preload", "game.exe", "--all", "--jobs", "4"]).is_ok());
+    assert!(Cli::try_parse_from(["darper", "preload", "--used", "--all"]).is_err());
+    assert!(Cli::try_parse_from(["darper", "preload", "--jobs", "0"]).is_err());
+    assert!(Cli::try_parse_from(["darper", "preload", "--dir", "d", "--these", "1,2"]).is_ok());
+    // A child needs both, and is no whole preload.
+    assert!(Cli::try_parse_from(["darper", "preload", "--these", "1,2"]).is_err());
+    assert!(Cli::try_parse_from(["darper", "preload", "--dir", "d"]).is_err());
+    assert!(Cli::try_parse_from(["darper", "preload", "game.exe", "--dir", "d", "--these", "1"]).is_err());
+    assert!(Cli::try_parse_from(["darper", "clear-shaders"]).is_ok());
+    assert!(Cli::try_parse_from(["darper", "clear-shaders", "game.exe"]).is_ok());
 }
 
 #[cfg(test)]

@@ -303,7 +303,19 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        // Above the console's 30, 40 and 60: 120, 144 and 240, and "unlimited", 1000 (a frame
+        // interval of a millisecond, which no frame gets under; the title divides by the
+        // value, so 0 is not one). The game clock's least step follows the cap, so the title
+        // keeps time at any of them.
+        choices: &[
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+            c("unlimited", 1000.0),
+        ],
         when: When::Now,
         env: Some("DARPER_FRAME_RATE"),
     },
@@ -311,7 +323,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside darper.exe, or DARPER_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside darper.exe, or DARPER_DITTOSR_PATH), in place of the title's own (off), which on Series X at an output of 1440 lines renders at the full output size (native 1440p; DARPER_NATIVE_1440P=0 keeps two thirds at 2560x1440, DARPER_RENDER_1080P=1 renders 1080 lines) and elsewhere at two thirds of it.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
         when: When::Reset,

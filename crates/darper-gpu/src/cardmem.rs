@@ -165,10 +165,12 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    // (Darper's small-card guard: with no budget asked, a small card is
+    // planned under the system's, `crate::smallcard`.)
+    l.figures = host.video_memory().map(|[system, used, ..]| {
+        let budget = crate::smallcard::planned_budget(system, (asked != 0).then_some(asked), crate::smallcard::headroom());
+        crate::smallcard::said(system, budget);
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);

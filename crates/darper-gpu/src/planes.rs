@@ -39,6 +39,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float shadow_lift;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -82,6 +83,12 @@ float4 texel(Corner c) : SV_Target {
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
+    // DARPER_SHADOW_LIFT (F1 > Lighting > Gray shadow lift): dark scene pixels lifted in
+    // display space, bright and saturated ones kept (Darper's compose pass). SDR only.
+    if (shadow_lift > 0.0 && (flags & 1u) == 0u) {
+        float dark = saturate(1.0 - 2.0 * max(col.r, max(col.g, col.b)));
+        col.rgb += shadow_lift * dark * dark;
+    }
     return col;
 }
 "#;
@@ -103,6 +110,38 @@ pub fn exposure_ev() -> f32 {
 /// Whether a non-zero exposure offset is currently active.
 pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
+}
+
+/// The gray shadow lift (`DARPER_SHADOW_LIFT`, F1 > Lighting, Darper's row): 0 (off) to 0.3,
+/// read from the variable at the first ask, then as the menu sets it (live). Stored as f32 bits;
+/// `u32::MAX` while not read yet.
+static SHADOW_LIFT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A lift from the switch's text: a finite number clamped to 0..=0.3; anything else 0.
+fn parse_lift(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 0.3)
+}
+
+/// The gray shadow lift now.
+pub fn shadow_lift() -> f32 {
+    let bits = SHADOW_LIFT.load(Ordering::Relaxed);
+    if bits != u32::MAX {
+        return f32::from_bits(bits);
+    }
+    let lift = parse_lift(std::env::var("DARPER_SHADOW_LIFT").ok().as_deref());
+    // (A set from the menu in between wins.)
+    let _ = SHADOW_LIFT.compare_exchange(u32::MAX, lift.to_bits(), Ordering::Relaxed, Ordering::Relaxed);
+    f32::from_bits(SHADOW_LIFT.load(Ordering::Relaxed))
+}
+
+/// Sets the gray shadow lift at once (the F1 row), from its text.
+pub fn set_shadow_lift(value: &str) {
+    SHADOW_LIFT.store(parse_lift(Some(value)).to_bits(), Ordering::Relaxed);
+}
+
+/// Whether the picture is drawn rather than copied: an exposure offset or a shadow lift.
+pub(crate) fn picture_adjusted() -> bool {
+    exposure_active() || shadow_lift() > 0.0
 }
 
 /// Status string for the F10 settings menu.
@@ -175,7 +214,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -382,7 +421,8 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let lift = if blend { 0.0f32 } else { shadow_lift() };
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, lift.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -417,6 +457,36 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lift_is_clamped_and_read_from_its_text() {
+        assert_eq!(parse_lift(None), 0.0);
+        assert_eq!(parse_lift(Some("")), 0.0);
+        assert_eq!(parse_lift(Some("0.12")), 0.12);
+        assert_eq!(parse_lift(Some(" 0.3 ")), 0.3);
+        assert_eq!(parse_lift(Some("1")), 0.3);
+        assert_eq!(parse_lift(Some("-1")), 0.0);
+        assert_eq!(parse_lift(Some("nan")), 0.0);
+    }
+
+    /// The menu's thread sets it while present threads read it: every read is a value set.
+    #[test]
+    fn the_lift_is_set_live_across_threads() {
+        set_shadow_lift("0.06");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..1000 {
+                    set_shadow_lift(if i % 2 == 0 { "0.15" } else { "0.06" });
+                }
+            });
+            for _ in 0..1000 {
+                let v = shadow_lift();
+                assert!(v == 0.06 || v == 0.15, "{v}");
+            }
+        });
+        set_shadow_lift("0");
+        assert_eq!(shadow_lift(), 0.0);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

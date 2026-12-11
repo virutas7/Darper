@@ -43,6 +43,11 @@ struct FenceDesc {
     compare: usize,
 }
 
+/// How long the title's fence wait sleeps on the fence's value before it looks again: only a
+/// safety net, since `darper_gpu::fence::set`, the one writer, wakes address waiters at once.
+/// It was 1 ms: tens of thousands of needless timer wake-ups a session.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -96,7 +101,8 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { darper_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken =
+            unsafe { darper_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS) };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -261,7 +267,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -327,7 +333,7 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
+/// Darper's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
@@ -449,8 +455,8 @@ mod ui_pool_tests {
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darper 1440p)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darper 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
@@ -720,7 +726,7 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 /// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
 /// that merge. Call before the title runs.
 ///
-/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
+/// Ported from an earlier fork's range allocator
 /// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
 /// the same two fixes at the same three RVAs, with `darper_loader::detour`
 /// building the relay, the copy of the displaced prologue and the jump back,
@@ -2417,6 +2423,22 @@ extern "system" fn rain_height_range_read() -> usize {
     darper_hle::rainrange::read()
 }
 
+/// Whether `DARPER_RAIN_RANGE` (its value) leaves the rain height range as
+/// the title has it: `0` does; on otherwise, as Darper ships it.
+fn rain_range_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "0")
+}
+
+#[cfg(test)]
+#[test]
+fn the_rain_range_fix_is_on_unless_0() {
+    assert!(!rain_range_off(None));
+    assert!(!rain_range_off(Some("1")));
+    assert!(!rain_range_off(Some("")));
+    assert!(rain_range_off(Some("0")));
+    assert!(rain_range_off(Some(" 0")));
+}
+
 /// Detours the rain collision phase's prepare and retargets the height
 /// map build's two reads of the phase's height range in the image at
 /// `base`, if it is a build we have them for: the build then turns a
@@ -2425,6 +2447,11 @@ extern "system" fn rain_height_range_read() -> usize {
 /// Call before the title runs.
 pub fn rain_height_range(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";
+    // `DARPER_RAIN_RANGE=0` (F1 > Advanced > Rain fog fix off): the title's code as it is.
+    if rain_range_off(std::env::var("DARPER_RAIN_RANGE").ok().as_deref()) {
+        tracing::info!("hook: rain height range left as the title has it (DARPER_RAIN_RANGE=0)");
+        return;
+    }
     let Some(r) = darper_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
         tracing::warn!("hook: none for this build (rain height range): {WITHOUT}");
         return;

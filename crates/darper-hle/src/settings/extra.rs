@@ -6,11 +6,11 @@
 //! shader heap (read at the start, set by `darper nv-profile` as
 //! Administrator).
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::State;
 use super::menu;
+use crate::modules::gameinput::mouse;
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,7 +33,78 @@ pub(super) struct Start {
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+
+/// The preload's worker counts the menu offers, auto first.
+pub const PRELOAD_WORKERS: &[(&str, &str)] = &[
+    ("", "menu.choice.auto"),
+    ("1", "1"),
+    ("2", "2"),
+    ("4", "4"),
+    ("6", "6"),
+    ("8", "8"),
+    ("12", "12"),
+    ("16", "16"),
+    ("24", "24"),
+    ("32", "32"),
+];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+
+/// A part of the stats panel: shown (the default) or hidden.
+const SHOWN_HIDDEN: &[(&str, &str)] = &[("1", "look.value.shown"), ("0", "look.value.hidden")];
+/// Darper's stages of a renderer switch (F1 > Advanced): 2 first, its default.
+const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "look.advanced.stage_off")];
+
+/// MAP KEY SPEED's values (`DARPER_KEY_STICK_MENU`): the default (0.5) first.
+pub const MAP_KEY_SPEEDS: &[(&str, &str)] = &[
+    ("", "look.map_key_speed.default"),
+    ("0.25", "0.25"),
+    ("0.4", "0.4"),
+    ("0.75", "0.75"),
+    ("1", "look.map_key_speed.full"),
+];
+
+/// Darper's PRESETS row (`super::picture`): CUSTOM, then from the most
+/// frames to the best picture.
+const PICTURE_PRESETS: &[(&str, &str)] = &[
+    ("custom", "look.start.picture_preset.custom"),
+    ("ultra", "look.start.picture_preset.ultra"),
+    ("low", "look.start.picture_preset.low"),
+    ("medium", "look.start.picture_preset.medium"),
+    ("high", "look.start.picture_preset.high"),
+    ("veryhigh", "look.start.picture_preset.veryhigh"),
+    ("max", "look.start.picture_preset.max"),
+];
+
+/// Darper's TEXTURE LOD BIAS values (`darper_gpu::mip_bias`): off (the
+/// title's own), NVIDIA's advice for the upscaler, its softer form, or an
+/// offset.
+const MIP_BIASES: &[(&str, &str)] = &[
+    ("", "menu.choice.off"),
+    ("auto", "look.start.mip_bias.auto"),
+    ("auto-soft", "look.start.mip_bias.auto_soft"),
+    ("-3", "-3.00"),
+    ("-2.75", "-2.75"),
+    ("-2.5", "-2.50"),
+    ("-2.25", "-2.25"),
+    ("-2", "-2.00"),
+    ("-1.75", "-1.75"),
+    ("-1.5", "-1.50"),
+    ("-1.25", "-1.25"),
+    ("-1", "-1.00"),
+    ("-0.75", "-0.75"),
+    ("-0.5", "-0.50"),
+    ("-0.25", "-0.25"),
+    ("0", "0.00"),
+    ("0.25", "+0.25"),
+    ("0.5", "+0.50"),
+    ("0.75", "+0.75"),
+    ("1", "+1.00"),
+];
+
+/// Darper's SCREEN EFFECTS rows: the effect shown (`1`) or left out (`0`,
+/// as Darper's play defaults have each); `darper run` sets the effect's
+/// `DARPER_NO_...` switch from it.
+const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -52,9 +123,22 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("DARPER_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("DARPER_WHEEL_SCROLL_INVERT") },
     Start {
+        key: "lmb_melee",
+        store: Store::Controls,
+        values: &[("0", "menu.choice.off"), ("b", "B"), ("x", "X"), ("1", "X + RT")],
+        first: Some("DARPER_LMB_MELEE"),
+    },
+    Start {
         key: "controls",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("mnk", "look.controls.mnk"),
+            ("pad", "look.controls.pad"),
+            // Darper's DUALSENSE (NATIVE): pads only, PlayStation pads read
+            // beside XInput's and their prompts (`darper run`).
+            ("dualsense", "look.controls.dualsense"),
+        ],
         first: Some("DARPER_CONTROLS"),
     },
     Start {
@@ -171,6 +255,36 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARPER_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("DARPER_STRETCH") },
+    // Darper F1 rows whose code the base already has.
+    Start {
+        key: "dlss_preset",
+        store: Store::Menu,
+        values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")],
+        first: Some("DARPER_DLSS_PRESET"),
+    },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("DARPER_HDR") },
+    // ReBAR: card memory the CPU writes straight into (`GPU_UPLOAD` heaps or
+    // NVAPI CPU-visible memory). Off by default, as Darper ships it.
+    Start { key: "rebar", store: Store::Menu, values: OFF_ON, first: Some("DARPER_GPU_UPLOAD") },
+    Start {
+        key: "skip_intro",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "look.skip_intro.once"), ("all", "look.skip_intro.all")],
+        first: Some("DARPER_SKIP_BINK"),
+    },
+    Start {
+        key: "dark_title",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("DARPER_DARK_TITLE"),
+    },
+    Start { key: "map_drag_invert", store: Store::Menu, values: OFF_ON, first: Some("DARPER_MAP_DRAG_INVERT") },
+    Start {
+        key: "dualsense",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("DARPER_DUALSENSE"),
+    },
     Start {
         key: "stream_budget",
         store: Store::Menu,
@@ -183,6 +297,160 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
     },
+    // Darper's F1 > Memory rows (CARRY.md row 2 and the Memory tab). Each
+    // keeps Darper's variable and default; `apps/darper` `run::menu_choices`
+    // hands a kept value on. Rows in [`NOT_IN_BUILD`] are shown dimmed.
+    Start { key: "wc_no_back", store: Store::Menu, values: ON_OFF, first: Some("DARPER_WC_NO_BACK") },
+    Start {
+        key: "inplace_view",
+        store: Store::Menu,
+        values: &[("0", "look.inplace_view.off"), ("1", "look.inplace_view.part"), ("2", "look.inplace_view.buffers")],
+        first: Some("DARPER_INPLACE_VIEW"),
+    },
+    Start { key: "soft_views", store: Store::Menu, values: ON_OFF, first: Some("DARPER_SOFT_VIEWS") },
+    Start { key: "texture_no_wait", store: Store::Menu, values: ON_OFF, first: Some("DARPER_TEXTURE_NO_WAIT") },
+    Start {
+        key: "texture_pass_budget",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("8", "8 ms"), ("16", "16 ms")],
+        first: Some("DARPER_TEXSPK_PASS_MS"),
+    },
+    Start {
+        key: "ram_trim",
+        store: Store::Menu,
+        values: &[
+            ("driver-cache", "look.ram_trim.driver_cache"),
+            ("soft", "look.ram_trim.soft"),
+            ("whole", "look.ram_trim.whole"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("DARPER_RAM_TRIM"),
+    },
+    Start { key: "pipeline_release", store: Store::Menu, values: ON_OFF, first: Some("DARPER_PIPELINE_RELEASE") },
+    Start { key: "audio_heap_lock", store: Store::Menu, values: OFF_ON, first: Some("DARPER_AUDIO_HEAP_LOCK") },
+    // Darper's PRECOMPILE WORKERS (Tools): the workers of the next shader preload
+    // (`darper preload`, `DARPER_PRELOAD_JOBS`); auto is each step's own default.
+    Start { key: "preload_workers", store: Store::Menu, values: PRELOAD_WORKERS, first: Some("DARPER_PRELOAD_JOBS") },
+    // Darper's F1 Lighting rows and its ray tracing rows (`super::lighting`).
+    Start { key: "light_estimate", store: Store::Menu, values: super::lighting::LIGHT_ESTIMATE, first: Some("DARPER_AMBIENT") },
+    Start { key: "shadow_lift", store: Store::Menu, values: super::lighting::SHADOW_LIFT, first: Some("DARPER_SHADOW_LIFT") },
+    Start { key: "neutral_probe", store: Store::Menu, values: super::lighting::NEUTRAL_PROBE, first: Some("DARPER_PROBE_NEUTRAL") },
+    Start { key: "reflection_estimate", store: Store::Menu, values: OFF_ON, first: Some("DARPER_AMBIENT_SPECULAR") },
+    Start { key: "fog_cap", store: Store::Menu, values: super::lighting::FOG_CAP, first: Some("DARPER_AMBIENT_AIR") },
+    Start { key: "water_light", store: Store::Menu, values: ON_OFF, first: Some("DARPER_WATER_LIGHT") },
+    Start { key: "leave_out", store: Store::Menu, values: super::lighting::LEAVE_OUT, first: Some("DARPER_LEAVE_OUT") },
+    Start { key: "distant_rt_shadows", store: Store::Menu, values: ON_OFF, first: Some("DARPER_DISTANT_RT_SHADOWS") },
+    Start { key: "repainted_textures", store: Store::Menu, values: super::lighting::REPAINTED, first: None },
+    Start { key: "chroma_scrub", store: Store::Menu, values: OFF_ON, first: Some("DARPER_AMBIENT_CHROMA_SCRUB") },
+    Start { key: "mirror_light", store: Store::Menu, values: super::lighting::MIRROR_LIGHT, first: Some("DARPER_MIRROR_AMBIENT") },
+    Start { key: "ray_tracing", store: Store::Menu, values: super::lighting::RAY_TRACING, first: Some("DARPER_MENU_RT") },
+    Start { key: "hw_rt_host", store: Store::Menu, values: super::lighting::HW_RT_HOST, first: None },
+    Start { key: "hw_rt_positions", store: Store::Menu, values: super::lighting::HW_RT_POSITIONS, first: None },
+    Start { key: "hw_rt_compact", store: Store::Menu, values: super::lighting::HW_RT_COMPACT, first: None },
+    // Darper's F1 > Frame generation and Display and info rows the base had not
+    // (`darper run` sets their variables: `apps/darper/src/display_rows.rs`).
+    Start { key: "fsr4_int8", store: Store::Menu, values: OFF_ON, first: Some("DARPER_FSR4_INT8") },
+    Start { key: "movie_gate", store: Store::Menu, values: OFF_ON, first: Some("DARPER_MOVIE_GATE") },
+    Start { key: "force_mfg_rtx40", store: Store::Menu, values: OFF_ON, first: Some("DARPER_FORCE_MFG_RTX40") },
+    Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("DARPER_ADVISOR") },
+    Start { key: "fps_line", store: Store::Menu, values: ON_OFF, first: Some("DARPER_FPS_LINE") },
+    // Darper's Stats rows: what the panel (F3) shows, at once (`DARPER_PANEL_*`).
+    Start {
+        key: "stats_see",
+        store: Store::Menu,
+        values: &[("", "look.stats_see.default"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
+        first: Some("DARPER_PANEL_SEE"),
+    },
+    Start { key: "stats_fps", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_FPS") },
+    Start { key: "stats_game", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_GAME") },
+    Start { key: "stats_picture", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_PICTURE") },
+    Start { key: "stats_gpu", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_GPU") },
+    Start { key: "stats_memory", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_MEMORY") },
+    Start { key: "stats_cpu", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_CPU") },
+    Start { key: "stats_specs", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_SPECS") },
+    Start { key: "stats_graphs", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARPER_PANEL_GRAPHS") },
+    Start { key: "stats_cost", store: Store::Menu, values: OFF_ON, first: Some("DARPER_PANEL_COST") },
+    Start { key: "tearing", store: Store::Menu, values: ON_OFF, first: Some("DARPER_TEARING") },
+    Start {
+        key: "pace",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("1", "look.pace.1"), ("2", "look.pace.2"), ("4", "look.pace.4")],
+        first: Some("DARPER_PACE"),
+    },
+    Start { key: "keep_awake", store: Store::Menu, values: ON_OFF, first: Some("DARPER_KEEP_AWAKE") },
+    Start {
+        key: "pause_idle",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("60", "look.pause_idle.60"), ("300", "look.pause_idle.300")],
+        first: Some("DARPER_PAUSE_IDLE_SECS"),
+    },
+    Start { key: "skip_start", store: Store::Menu, values: OFF_ON, first: Some("DARPER_SKIP_START") },
+    Start {
+        key: "dsp_gain",
+        store: Store::Menu,
+        values: &[("1", "look.dsp_gain.default"), ("1.5", "1.5"), ("2", "2"), ("3", "3"), ("4", "4")],
+        first: Some("DARPER_DSP_GAIN"),
+    },
+    // Darper's Controls rows (its F1 menu): MOUSE CAPTURE, DIRECT MOUSE AIM,
+    // MAP KEY SPEED (live), ENGLISH KEYBOARD, OTHER CONTROLLERS and STADIA
+    // CONTROLLER. `darper run` hands each to the next start as its variable.
+    Start { key: "mouse_capture", store: Store::Menu, values: ON_OFF, first: Some("DARPER_MOUSE_CAPTURE") },
+    Start { key: "menu_mouse", store: Store::Menu, values: ON_OFF, first: Some("DARPER_MENU_MOUSE") },
+    Start { key: "bindings_only", store: Store::Menu, values: OFF_ON, first: Some("DARPER_BINDINGS_ONLY") },
+    Start { key: "wheel_hold", store: Store::Menu, values: OFF_ON, first: Some("DARPER_WHEEL_HOLD") },
+    Start { key: "wheel_sensitivity", store: Store::Menu,
+        values: &[("0.008", "0.008"), ("0.004", "0.004"), ("0.012", "0.012"), ("0.016", "0.016"), ("0.024", "0.024")],
+        first: Some("DARPER_WHEEL_SENS") },
+    Start { key: "map_drag_sensitivity", store: Store::Menu,
+        values: &[("2.5", "2.5"), ("0.5", "0.5"), ("1", "1"), ("5", "5"), ("10", "10")],
+        first: Some("DARPER_MAP_DRAG_SENS") },
+    Start { key: "native_mouse", store: Store::Menu, values: ON_OFF, first: Some("DARPER_NATIVE_MOUSE") },
+    Start { key: "map_key_speed", store: Store::Menu, values: MAP_KEY_SPEEDS, first: Some("DARPER_KEY_STICK_MENU") },
+    Start { key: "english_keyboard", store: Store::Menu, values: OFF_ON, first: Some("DARPER_IME_ENGLISH") },
+    Start { key: "generic_pads", store: Store::Menu, values: ON_OFF, first: Some("DARPER_GENERIC_PADS") },
+    Start { key: "hid_pads", store: Store::Menu, values: ON_OFF, first: Some("DARPER_HID_PADS") },
+    // Darper's Picture rows (`super::picture`).
+    Start { key: "picture_preset", store: Store::Menu, values: PICTURE_PRESETS, first: None },
+    Start {
+        key: "aspect_ratio",
+        store: Store::Menu,
+        values: &[
+            ("16:9", "16:9"),
+            ("16:10", "16:10 (2304 × 1440)"),
+            ("21:9", "21:9 (3440 × 1440)"),
+            ("32:9", "32:9 (5120 × 1440)"),
+            ("4:3", "4:3 (1920 × 1440)"),
+        ],
+        first: Some("DARPER_ASPECT"),
+    },
+    Start {
+        key: "adapter",
+        store: Store::Menu,
+        values: &[
+            ("", "menu.choice.auto"),
+            ("#1", "look.start.adapter.card1"),
+            ("#2", "look.start.adapter.card2"),
+            ("#3", "look.start.adapter.card3"),
+            ("#4", "look.start.adapter.card4"),
+        ],
+        first: Some("DARPER_ADAPTER"),
+    },
+    Start { key: "sharpener", store: Store::Menu, values: &[("nis", "NIS"), ("cas", "CAS")], first: Some("DARPER_SHARPENER") },
+    Start { key: "mip_bias", store: Store::Menu, values: MIP_BIASES, first: Some("DARPER_MIP_BIAS") },
+    // Darper's Screen effects rows (`darper_loader::title_patch`, `darper_loader::weather`,
+    // `darper_shader::emit` postfx).
+    Start { key: "vignette", store: Store::Menu, values: EFFECT, first: Some("DARPER_NO_VIGNETTE") },
+    Start { key: "aim_vignette", store: Store::Menu, values: EFFECT, first: Some("DARPER_NO_AIM_VIGNETTE") },
+    Start { key: "screen_gradient", store: Store::Menu, values: EFFECT, first: Some("DARPER_NO_SCREEN_GRADIENT") },
+    Start { key: "screen_overlay", store: Store::Menu, values: EFFECT, first: Some("DARPER_NO_SCREEN_OVERLAY") },
+    Start { key: "lens_flare", store: Store::Menu, values: EFFECT, first: Some("DARPER_NO_LENS_FLARE") },
+    Start { key: "depth_of_field", store: Store::Menu, values: EFFECT, first: Some("DARPER_NO_DOF") },
+    Start {
+        key: "weather",
+        store: Store::Menu,
+        values: &[("game", "look.start.weather.game"), ("classic", "look.start.weather.varied")],
+        first: Some("DARPER_WEATHER"),
+    },
     Start {
         key: "graphics_preset",
         store: Store::Menu,
@@ -192,7 +460,51 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    // Darper's F1 > Advanced (for tests), in its order; `super::advanced` says
+    // which work in this build and which wait for their feature (dimmed).
+    Start { key: "early_depth", store: Store::Menu, values: ON_OFF, first: Some("DARPER_EARLY_DEPTH") },
+    Start { key: "relay", store: Store::Menu, values: STAGES, first: Some("DARPER_RELAY") },
+    Start { key: "card_steps", store: Store::Menu, values: STAGES, first: Some("DARPER_CARD_STEPS") },
+    Start { key: "placed_fills", store: Store::Menu, values: OFF_ON, first: Some("DARPER_PLACED_FILLS") },
+    Start { key: "narrow_barriers", store: Store::Menu, values: OFF_ON, first: Some("DARPER_NARROW_BARRIERS") },
+    Start { key: "indirect_batch", store: Store::Menu, values: STAGES, first: Some("DARPER_INDIRECT_BATCH") },
+    // The base's card copies start at 1 MiB: its default stays (Darper's launcher sets 64).
+    Start { key: "card_buffers_min_kb", store: Store::Menu, values: &[("1024", "1024"), ("64", "64")], first: Some("DARPER_CARD_BUFFERS_MIN_KB") },
+    Start {
+        key: "port_constants",
+        store: Store::Menu,
+        values: &[("", "menu.choice.auto"), ("0", "menu.choice.off"), ("1", "menu.choice.on")],
+        first: Some("DARPER_PORT_CONSTANTS"),
+    },
+    Start { key: "thin", store: Store::Menu, values: ON_OFF, first: Some("DARPER_THIN") },
+    Start { key: "join_parts", store: Store::Menu, values: &[("8", "8"), ("1", "look.advanced.join_parts_off")], first: Some("DARPER_JOIN_PARTS") },
+    Start { key: "async_submit", store: Store::Menu, values: OFF_ON, first: Some("DARPER_ASYNC_SUBMIT") },
+    // The base's added recording threads: its default (the most the build allows) stays.
+    Start {
+        key: "recording_threads",
+        store: Store::Menu,
+        values: &[("", "look.advanced.threads_most"), ("title", "look.advanced.threads_title"), ("6", "6"), ("7", "7"), ("8", "8")],
+        first: Some("DARPER_RECORDING_THREADS"),
+    },
+    Start { key: "bake_flush_narrow", store: Store::Menu, values: ON_OFF, first: Some("DARPER_BAKE_FLUSH_NARROW") },
+    Start { key: "rain_range", store: Store::Menu, values: ON_OFF, first: Some("DARPER_RAIN_RANGE") },
+    Start { key: "record_guard", store: Store::Menu, values: ON_OFF, first: Some("DARPER_RECORD_GUARD") },
+    Start { key: "skip_title_asserts", store: Store::Menu, values: OFF_ON, first: Some("DARPER_SKIP_TITLE_ASSERTS") },
 ];
+
+/// Darper's rows whose feature this build does not have yet: shown dimmed,
+/// not changed, with the note (a message key) that says why. PARITY.md
+/// lists them.
+pub(super) const NOT_IN_BUILD: &[(&str, &str)] = &[
+    ("inplace_view", "look.start.inplace_view.missing"),
+    ("soft_views", "look.start.soft_views.missing"),
+    ("texture_pass_budget", "look.start.texture_pass_budget.missing"),
+];
+
+/// The note of a row [`NOT_IN_BUILD`] holds.
+pub(super) fn not_in_build(key: &str) -> Option<&'static str> {
+    NOT_IN_BUILD.iter().find(|(k, _)| *k == key).map(|(_, note)| *note)
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -201,83 +513,6 @@ pub(super) fn start(key: &str) -> Option<usize> {
 /// A value's name as shown.
 pub(super) fn name(text: &'static str) -> &'static str {
     darper_core::i18n::lookup(text).unwrap_or(text)
-}
-
-/// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside darper.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("DARPER_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
-}
-
-fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
-}
-
-/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
-/// it (UTF-16 or a code page too).
-fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
-    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
-}
-
-/// `key`'s value in a `controls.ini` text as the game reads it
-/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
-/// byte order mark skipped.
-fn controls_value_in(text: &str, key: &str) -> Option<String> {
-    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
-}
-
-/// `key = to` in `controls.ini`, its other lines kept.
-fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
-}
-
-/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
-/// (UTF-16 or a code page too). A file that is there but cannot be read is
-/// left as it is: written from nothing, it would lose every other line.
-fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => crate::modules::gameinput::mouse::decode_controls(&bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
-            return Err(e);
-        }
-    };
-    let mut found = false;
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            // (A byte order mark before the first key is kept, not taken as part of it.)
-            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
-                found = true;
-                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
-                format!("{bom}{key} = {to}")
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        out.push(format!("{key} = {to}"));
-    }
-    std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
 /// The index of a start option's value as kept (0, the default, when not kept).
@@ -292,7 +527,20 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
+        Store::Controls => match o.key {
+            "sensitivity" => {
+                let current = mouse::look_sensitivity();
+                return o.values.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    let distance = |v: &str| (current - v.parse::<f32>().unwrap_or(1.0)).abs();
+                    distance(a.0).total_cmp(&distance(b.0))
+                }).map_or(0, |(idx, _)| idx);
+            }
+            "invert_y" => return usize::from(mouse::look_invert_y()),
+            "wheel_invert" => return usize::from(mouse::wheel_invert()),
+            "lmb_melee" => Some(mouse::lmb_melee().ini_value().to_owned()),
+            "vehicle_auto_center" => Some(mouse::vehicle_auto_center_mode().ini_value().to_owned()),
+            _ => None,
+        },
     };
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
@@ -305,6 +553,10 @@ fn default_of(o: &Start) -> usize {
 
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
+    if STARTS[i].store == Store::Controls {
+        // These environment values supply defaults. The controls file wins.
+        return false;
+    }
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
@@ -333,14 +585,55 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
+            let saved = match o.key {
+                "sensitivity" => mouse::set_sensitivity(value.parse().unwrap_or(1.0)),
+                "invert_y" => mouse::set_invert_y(value == "1"),
+                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+                "lmb_melee" => mouse::set_lmb_melee(mouse::LmbMelee::parse(value).unwrap_or_default()),
+                "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(
+                    mouse::AutoCenterMode::parse(value).unwrap_or(mouse::AutoCenterMode::On)),
+                _ => return,
+            };
+            if let Err(e) = saved {
                 println!("settings       menu: controls.ini not written ({e})");
             }
+            return;
         }
+    }
+    if super::lighting::set_live(o.key, value) {
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         darper_gpu::overlay::panels::set(o.key, value);
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if let Some(var) = o.key.strip_prefix("stats_").and_then(|_| o.first) {
+        // At once, as in Darper: the panel reads its `DARPER_PANEL_*` switches
+        // each time it is drawn.
+        // SAFETY: the panel reads them through `std::env`, which holds the same
+        // lock as this write; nothing outside Rust reads these variables.
+        unsafe {
+            if value.is_empty() {
+                std::env::remove_var(var);
+            } else {
+                std::env::set_var(var, value);
+            }
+        }
+        set_by_menu(var);
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "fps_line" || o.key == "what_limits_fps" {
+        // At once, as in Darper (F2 toggles the advisor too).
+        let on = value == "1";
+        if o.key == "fps_line" {
+            darper_gpu::overlay::display::set_fps_line(on);
+        } else {
+            darper_gpu::overlay::display::set_advisor(on);
+        }
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
@@ -367,6 +660,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
         );
+        return;
+    }
+    if o.key == "map_key_speed" {
+        // At once, as in Darper.
+        crate::modules::gameinput::set_key_stick_menu(value);
+        println!("settings       menu: map_key_speed -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "haptics_gain" {
@@ -494,16 +793,45 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// variables `darper run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
 pub(super) fn restart() -> bool {
+    restart_then(None)
+}
+
+/// F1's PRELOAD SHADERS (Darper's Tools action): keeps the list of the
+/// title's pipelines, ends this run and starts darper again with
+/// `DARPER_PRELOAD=1` for that start alone, which preloads every shader
+/// before the title (`darper preload`, the app's `preload/start.rs`). False if
+/// the new run could not be started.
+pub fn restart_to_preload() -> bool {
+    restart_then(Some("DARPER_PRELOAD"))
+}
+
+/// F1's CLEAR SHADER CACHE (Darper's Tools action): ends this run and starts
+/// darper again with `DARPER_CLEAR_SHADERS=1` for that start alone, which
+/// deletes the shaders and pipelines made so far before the title
+/// (`darper clear-shaders`). False if the new run could not be started.
+pub fn restart_to_clear_shaders() -> bool {
+    restart_then(Some("DARPER_CLEAR_SHADERS"))
+}
+
+/// [`restart`], with `switch` set to `1` for the new start. With a switch
+/// the list of the title's pipelines and the blobs still queued are written
+/// first, so that the new start's preload has every pipeline of this run.
+fn restart_then(switch: Option<&str>) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    if let Some(switch) = switch {
+        cmd.env(switch, "1");
+        darper_gpu::pipeline::save_pipeline_cache();
+    }
     match cmd.spawn() {
         Ok(_) => {
-            println!("settings       menu: restarting");
+            println!("settings       menu: restarting{}", switch.map(|s| format!(" with {s}=1")).unwrap_or_default());
             crate::modules::gameinput::shutdown();
+            darper_gpu::flush_frame_csv_on_exit();
             std::process::exit(0);
         }
         Err(e) => {
@@ -604,77 +932,6 @@ mod tests {
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
     }
 
-    /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
-    /// changes its line and keeps the others, instead of writing a file of
-    /// that one line.
-    #[test]
-    fn a_toggle_in_a_utf16_controls_ini_keeps_its_other_lines() {
-        let dir = std::env::temp_dir().join(format!("darper-extra-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(&path, bytes).expect("the file written");
-        set_controls_value_at(&path, "keyboard_driving", "1").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            after,
-            "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
-        );
-    }
-
-    /// A start option's row reads a UTF-16 controls.ini, and a first key
-    /// after a UTF-8 byte order mark, as the game does: the value in the
-    /// file, not the default.
-    #[test]
-    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
-        let dir = std::env::temp_dir().join(format!("darper-extra-read16-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let wide = dir.join("wide.ini");
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
-        std::fs::write(&wide, bytes).expect("the file written");
-        let bom = dir.join("bom.ini");
-        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
-        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(from_wide.as_deref(), Some("2"));
-        assert_eq!(from_bom.as_deref(), Some("1.5"));
-    }
-
-    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
-    /// order mark is changed in place, not written a second time at the end.
-    #[test]
-    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
-        let dir = std::env::temp_dir().join(format!("darper-extra-bom-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
-        set_controls_value_at(&path, "sensitivity", "3").expect("written");
-        let after = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
-    }
-
-    /// A missing controls.ini is made with the one line; one that is there
-    /// but cannot be read (here a folder by that name) is not written over.
-    #[test]
-    fn a_controls_ini_that_cannot_be_read_is_not_written_over() {
-        let dir = std::env::temp_dir().join(format!("darper-extra-unread-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
-        let missing = dir.join("missing.ini");
-        set_controls_value_at(&missing, "keyboard_driving", "1").expect("made");
-        let made = std::fs::read_to_string(&missing).unwrap_or_default();
-        let refused = set_controls_value_at(&dir.join("folder.ini"), "keyboard_driving", "1");
-        let still_a_folder = dir.join("folder.ini").is_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(made, "keyboard_driving = 1\r\n");
-        assert!(refused.is_err());
-        assert!(still_a_folder);
-    }
-
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {
         for &(key, value) in PERFORMANCE_SETTINGS {
@@ -727,16 +984,6 @@ mod tests {
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
     }
 
-    #[test]
-    fn a_controls_row_shows_the_value_the_game_reads() {
-        // `crate::modules::gameinput::mouse` takes a key's last line, skips
-        // empty values and a byte order mark; the row must show the same.
-        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
-        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
-        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
-        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
-        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
-    }
 
     #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {
@@ -747,5 +994,35 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    /// Darper's Memory rows: Darper's defaults first, every dimmed one a
+    /// row of its own.
+    #[test]
+    fn darpers_memory_rows_start_at_darpers_defaults() {
+        let first = |key: &str| STARTS[start(key).unwrap_or_else(|| panic!("{key}"))].values[0].0;
+        assert_eq!(first("wc_no_back"), "1");
+        assert_eq!(first("texture_no_wait"), "1");
+        assert_eq!(first("pipeline_release"), "1");
+        assert_eq!(first("soft_views"), "1");
+        assert_eq!(first("ram_trim"), "driver-cache");
+        assert_eq!(first("audio_heap_lock"), "0");
+        assert_eq!(first("inplace_view"), "0");
+        assert_eq!(first("texture_pass_budget"), "auto");
+        for (key, note) in NOT_IN_BUILD {
+            assert!(start(key).is_some(), "{key}");
+            assert_eq!(not_in_build(key), Some(*note));
+        }
+        assert_eq!(not_in_build("ram_trim"), None);
+    }
+
+    /// The preload's workers row offers auto first and counts the app's
+    /// `DARPER_PRELOAD_JOBS` reads as numbers.
+    #[test]
+    fn the_preload_workers_row_is_auto_then_counts() {
+        let i = start("preload_workers").expect("preload_workers");
+        assert_eq!(STARTS[i].first, Some("DARPER_PRELOAD_JOBS"));
+        assert_eq!(STARTS[i].values[0], ("", "menu.choice.auto"));
+        assert!(STARTS[i].values[1..].iter().all(|(v, _)| v.parse::<usize>().is_ok_and(|n| n > 0)));
     }
 }

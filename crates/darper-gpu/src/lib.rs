@@ -16,6 +16,18 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod barcap;
+/// Darper's small-card guard and its Series S profile for 8 GB cards (CARRY.md row 2).
+pub mod smallcard;
+/// Darper's RAM trim (`DARPER_RAM_TRIM`): untouched memory handed back to Windows.
+mod ramtrim;
+/// Darper's skip of big copy-backs (`DARPER_WC_NO_BACK`).
+mod wcnoback;
+/// Darper's texture no-wait (`DARPER_TEXTURE_NO_WAIT`): reads of title memory do not wait for a remap.
+mod nowait;
+/// The title's write-combined heap as card memory the CPU maps (`DARPER_REBAR_POOLS=1`; ReBAR
+/// stage 3, off by default).
+pub mod rebar_pool;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -51,6 +63,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// The folders `darper get-dlss` and `darper get-fsr` fill, and their checks.
+pub mod fetched;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
@@ -105,10 +119,24 @@ mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
+// The driver compile memory guard (Darper's): `memguard` the floors, `compilemem` the gate.
+mod memguard;
+mod compilemem;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+// F1 > Lighting and Picture > Ray tracing (Darper's): the stand-ins for traced light and the
+// mode without ray tracing.
+mod ambient;
+mod mirror;
+mod lighting_passes;
+mod program_text;
+mod rt_mode;
+/// F1 > Picture > GPU (`DARPER_ADAPTER`, Darper's).
+pub mod adapter;
+/// F1 > Picture > Texture LOD bias (`DARPER_MIP_BIAS`, Darper's).
+pub mod mip_bias;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -130,6 +158,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod upscale_fallback;
 pub mod planes;
 mod stall;
 pub mod streamed;
@@ -140,7 +169,26 @@ pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
+// Darper's display and frame generation rows (F1 > Frame generation, Display and info).
+pub mod moviegate;
+pub mod pauseidle;
+mod refreshpace;
+pub mod start_notice;
+mod world;
+pub use world::world_since;
+// The bench kit's harness. The remote block (`DARPER_REMOTE`; opened only in a build with the
+// `bench-remote` feature): pads, tags, pins, screenshot requests and code patches an outside
+// tool sets. The in-game route (`DARPER_BENCH_ROUTE`): stepped by the remote block; off unless
+// its switch is set. The per-frame record (`DARPER_BENCH_CSV`): in every build, nothing runs
+// without its switch.
+pub mod remote;
+mod route;
+mod bench;
+pub use bench::flush_frame_csv_on_exit;
+mod screenshot;
 
+/// The build's name (the F1 menu's foot and the F3 panel name it).
+pub use host::build_name;
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
     on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,

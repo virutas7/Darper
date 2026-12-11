@@ -1,5 +1,5 @@
 //! DLSS Frame Generation and Reflex through NVIDIA Streamline: the second
-//! frame generation backend, ported from Darner (`darner-gpu::streamline`,
+//! frame generation backend, ported from Darper (`darper-gpu::streamline`,
 //! its Linux/NVIDIA fork "ultimate"), where it is the path that shows
 //! generated frames under Proton.
 //!
@@ -20,8 +20,8 @@
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
 //! `DARPER_STREAMLINE_DIR` names the folder; without it the first of
-//! `<exe>\streamline` and `<exe>\dlss` that
-//! holds `sl.interposer.dll`. `DARPER_STREAMLINE_VERIFY=0` skips the
+//! `<exe>\streamline`, `<exe>\dlss`, `DARPER_DLSS_PATH` and the folder
+//! `darper get-dlss` filled (`crate::fetched`) that holds `sl.interposer.dll`. `DARPER_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer. `DARPER_STREAMLINE_LOG=<folder>`:
 //! Streamline's own verbose log there. `DARPER_SL_BUFFERS` (2..8, default 4):
 //! back buffers of the swap chain while Streamline owns it.
@@ -206,15 +206,38 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The usual places of Streamline's folder, in the order they are tried.
 fn usual_dirs() -> Vec<PathBuf> {
+    usual_dirs_from(
+        std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).as_deref(),
+        std::env::var_os("DARPER_DLSS_PATH").filter(|v| !v.is_empty()).map(PathBuf::from),
+        crate::fetched::nvidia(),
+    )
+}
+
+/// [`usual_dirs`] of `darper.exe`'s folder, `DARPER_DLSS_PATH`'s folder and the folder
+/// `darper get-dlss` filled (given only once its fetch finished, `crate::fetched`). The
+/// fetched folder is last: a folder of the player's own that holds the interposer is one
+/// put there for Streamline, and wins.
+fn usual_dirs_from(exe_dir: Option<&Path>, dlss_path: Option<PathBuf>, fetched: Option<PathBuf>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+    if let Some(exe_dir) = exe_dir {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
-    if let Some(dlss) = std::env::var_os("DARPER_DLSS_PATH").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(dlss));
-    }
+    candidates.extend(dlss_path);
+    candidates.extend(fetched);
     candidates
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_is_looked_for_beside_the_exe_then_in_the_model_folder_then_in_the_download() {
+    let exe = Path::new(r"C:\Darper");
+    let dirs = usual_dirs_from(Some(exe), Some(PathBuf::from(r"D:\dlss")), Some(PathBuf::from(r"E:\fetched")));
+    assert_eq!(
+        dirs,
+        [exe.join("streamline"), exe.join("dlss"), PathBuf::from(r"D:\dlss"), PathBuf::from(r"E:\fetched")]
+    );
+    assert_eq!(usual_dirs_from(None, None, None), Vec::<PathBuf>::new());
 }
 
 /// What Streamline loads from its folder for frame generation, besides the
@@ -268,7 +291,7 @@ pub(crate) fn init() {
 
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
-        format!("no {INTERPOSER} found (DARPER_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
+        format!("no {INTERPOSER} found (DARPER_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss, DARPER_DLSS_PATH, the download of `darper get-dlss`)")
     })?;
     let path = std::path::absolute(dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
@@ -848,7 +871,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    // Held off for a movie or by the idle power saver (`crate::moviegate`, `crate::pauseidle`).
+    let wanted = if crate::moviegate::held_now() || crate::pauseidle::active() { 0 } else { crate::dlssfg::asked_count() };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
@@ -1077,6 +1101,16 @@ pub(crate) fn resizing() {
 /// generated).
 pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
+}
+
+/// Frames shown for each of the title's as asked of DLSS-G (1: it is off): what the overlay
+/// says where DLSS-G does not say what it showed (its count stays 1 on some cards and drivers,
+/// 2026-12-10 an RTX 5070 Ti, and the overlay said frame generation was off while it ran).
+pub fn asked_per_frame() -> u32 {
+    if !live() {
+        return 1;
+    }
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.on).map_or(1, |s| s.generated + 1)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.

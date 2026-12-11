@@ -1,6 +1,10 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
+//! The program's icon (`darper.ico` beside this file) goes in as a compiled resource file
+//! written here, so no resource compiler is needed: the icon of the file in Explorer and on
+//! the taskbar.
+//!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
@@ -73,7 +77,9 @@ use shader_sources::source_files;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
+    bundle_d3d12();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        icon();
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
@@ -86,6 +92,105 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    bundle_replacements();
+}
+
+/// Writes `bundled_shaders.rs` into `OUT_DIR`: every compiled replacement in
+/// `target/shader-replace` whose `<hash>.<stage>` has a source in
+/// `shaders/replace` (an output a removed source left behind is not taken),
+/// as `(path under the folder, include_bytes!)`, and `BUNDLE_ID`, a hash of
+/// the paths and bytes. `src/bundled_shaders.rs` writes them out at a start
+/// with no `shader-replace` folder beside the program, so the release is the
+/// exe alone.
+fn bundle_replacements() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let sources = repo.join("shaders").join("replace");
+    let out = repo.join("target").join("shader-replace");
+    fn walk(dir: &Path, base: &Path, sources: &Path, into: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, base, sources, into);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            // `<16 hex>.<stage>.<kind>`: kept when `<16 hex>.<stage>.hlsl` is a source.
+            let mut parts = name.splitn(3, '.');
+            let (Some(hash), Some(stage)) = (parts.next(), parts.next()) else { continue };
+            if !sources.join(format!("{hash}.{stage}.hlsl")).is_file() {
+                continue;
+            }
+            let rel = path.strip_prefix(base).expect("under the folder").to_string_lossy().replace('\\', "/");
+            into.push((rel, path));
+        }
+    }
+    let mut files = Vec::new();
+    walk(&out, &out, &sources, &mut files);
+    files.sort();
+    // FNV-1a over the paths and bytes: the folder a bundle is written to.
+    let mut id: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut text = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, path) in &files {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for b in rel.bytes().chain([0]).chain(bytes.iter().copied()) {
+            id = (id ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        text.push_str(&format!("    ({rel:?}, include_bytes!({:?})),\n", path.canonicalize().unwrap_or(path.clone())));
+    }
+    text.push_str("];\n");
+    text.push_str(&format!("pub const BUNDLE_ID: &str = \"{id:016x}\";\n"));
+    let dest = Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("bundled_shaders.rs");
+    std::fs::write(&dest, text).unwrap_or_else(|e| panic!("{}: {e}", dest.display()));
+}
+
+/// Writes `darper.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
+/// RT_GROUP_ICON that lists them) and hands it to the linker.
+fn icon() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let file = std::path::Path::new(&dir).join("darper.ico");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let Ok(ico) = std::fs::read(&file) else { return };
+    let word = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]) as usize;
+    let long = |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]) as usize;
+    if ico.len() < 6 || word(0) != 0 || word(2) != 1 || ico.len() < 6 + 16 * word(4) {
+        println!("cargo:warning=darper.ico is not an icon file: no icon");
+        return;
+    }
+    fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(32u32.to_le_bytes());
+        for n in [0xFFFF, kind, 0xFFFF, id] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(0u32.to_le_bytes()); // data version
+        out.extend(0x1030u16.to_le_bytes()); // moveable, pure, discardable
+        out.extend(0x0409u16.to_le_bytes()); // language
+        out.extend([0u8; 8]); // version, characteristics
+        out.extend(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    let mut res = Vec::new();
+    entry(&mut res, 0, 0, &[]);
+    let count = word(4);
+    let mut group = ico[..6].to_vec();
+    for i in 0..count {
+        let at = 6 + 16 * i;
+        let (size, offset) = (long(at + 8), long(at + 12));
+        let Some(picture) = ico.get(offset..offset + size) else {
+            println!("cargo:warning=darper.ico is cut short: no icon");
+            return;
+        };
+        entry(&mut res, 3, i as u16 + 1, picture);
+        group.extend(&ico[at..at + 12]);
+        group.extend((i as u16 + 1).to_le_bytes());
+    }
+    entry(&mut res, 14, 1, &group);
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("darper-icon.res");
+    std::fs::write(&out, res).expect("the .res is written into OUT_DIR");
+    println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -343,4 +448,25 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// `DARPER_D3D12_DIR=<folder>` (release builds): the folder's `D3D12Core.dll`, Microsoft's
+/// Agility SDK runtime, and its `microsoft-d3d12-license.txt` go into the program, which
+/// writes them to `D3D12\` beside itself where none is (`agility::ensure`). Without the
+/// variable none are carried.
+fn bundle_d3d12() {
+    println!("cargo:rerun-if-env-changed=DARPER_D3D12_DIR");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("bundled_d3d12.rs");
+    let dir = std::env::var_os("DARPER_D3D12_DIR").map(PathBuf::from).filter(|d| d.join("D3D12Core.dll").is_file());
+    let item = |name: &str, path: Option<PathBuf>| match path {
+        Some(p) => {
+            println!("cargo:rerun-if-changed={}", p.display());
+            format!("pub static {name}: Option<&[u8]> = Some(include_bytes!({:?}));\n", p.to_string_lossy())
+        }
+        None => format!("pub static {name}: Option<&[u8]> = None;\n"),
+    };
+    let core = dir.as_ref().map(|d| d.join("D3D12Core.dll"));
+    let license = dir.as_ref().map(|d| d.join("microsoft-d3d12-license.txt")).filter(|p| p.is_file());
+    let text = item("CORE", core) + &item("LICENSE", license);
+    std::fs::write(&out, text).expect("writing bundled_d3d12.rs");
 }

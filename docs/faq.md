@@ -25,25 +25,25 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 3. How do I go Fullscreen?
 - Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in DarperCity's `darper.exe`, add `$env:DARPER_DISPLAY_MODE = 'borderless'` inside `Darper\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+- Or, in Darper's `darper.exe`, add `$env:DARPER_DISPLAY_MODE = 'borderless'` inside `Darper\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
 
 ---
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 Two possibilities:
 1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Darper\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/darpercity/darper/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Darper\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\darper.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Darper\` folder.
+2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://git.gtahub.st/TrustNo1/Darper/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Darper\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\darper.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Darper\` folder.
 
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With DarperCity's `darper.exe`:** **No** — just run `& "C:\path\to\Darper\bin\darper.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
-- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`darper.exe`**! Because the executable is named **`darper.exe`**, adding `victory.exe` leaves `darper.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `darper.exe` is still at 512 MiB).
+- **With Darper's `darper.exe`:** **No** — just run `& "C:\path\to\Darper\bin\darper.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add another port's exe in step 10 instead of **`darper.exe`**! Because the executable is named **`darper.exe`**, adding another exe leaves `darper.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `darper.exe` is still at 512 MiB).
 - **Manual NVIDIA Profile Inspector steps (if using stock `darper.exe`):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `darper`.
   2. Enable the **Show unknown settings** filter icon (top bar) so hidden driver hex keys appear.
   3. Find **`0x001ABC0F`** and set it to **`0x80000000`** (2 GB, for 12 GB+ GPUs) or **`0x40000000`** (1 GB, for 8–10 GB GPUs).
-  4. Click **Add application to current profile** and select **`Darper\bin\darper.exe`** *(NOT `victory.exe`!)*.
+  4. Click **Add application to current profile** and select **`Darper\bin\darper.exe`** *(not another port's exe)*.
   5. Click **Apply changes** (top right).
 - **If an NVIDIA device-removal crash persists after correcting the shader heap:** follow the [D3D12 device-removal diagnostics](troubleshooting-and-crashes.md#2-detailed-fixes-for-common-errors). `DARPER_D3D12_DRED=1` records the command list and faulting GPU address. In older logs, `no breadcrumbs (0x887A0004)` means DRED data was unavailable; it is not necessarily the device-removal reason.
 
@@ -64,21 +64,21 @@ Two possibilities:
 ---
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
-- **Automatic (default, `DARPER_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`DARPER_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `DARPER_MOUSE_CAMERA=stick` to restore emulated right-stick).
+- **Automatic (default, `DARPER_CONTROLS=auto`):** The controller works; keyboard/mouse (and the mouse capture on a click) is off until you turn on **`F10` → Controls → Mouse & keyboard**, after which both work at the same time. Direct 1:1 mouse camera (`DARPER_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `DARPER_MOUSE_CAMERA=stick` to restore emulated right-stick).
 - **Force Gamepad-only or KBM-only:** Pick **Input mode** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F10` → Controls → Controller** (takes effect on next start), or set `$env:DARPER_CONTROLS = 'pad'` (or `'mnk'`) in `Darper\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F10`.
 
 ---
 
 ### 8. Copying saves crashed Darper or started a new game from scratch!
 - **Started from scratch:** The active profile directory is normally `Darper\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `DARPER_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `DARPER_DATA_DIR`; `darper.exe config` prints the effective `data_dir` when run in the same environment. If `DARPER_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\darper\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Darper\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from an earlier build or another port — only copy the **`saves`** and **`storage`** folders! Delete `Darper\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
 
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-- The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/darpercity/darper/tree/stock-original) branch is the **exact, unmodified** source archive.
-- Every single line added in DarperCity (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p darper` yourself.
+- Darper's sources and their origins are listed in [NOTICE.md](../NOTICE.md).
+- The [`stock-original`](https://git.gtahub.st/TrustNo1/Darper/tree/stock-original) branch is the **exact, unmodified** source archive.
+- Every single line added in Darper (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p darper` yourself.
 
 ---
 

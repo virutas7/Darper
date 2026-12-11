@@ -21,9 +21,9 @@
 //! which only looks at its own DLL), and those of DLLs the title loads
 //! later; a Bink export looked up with `GetProcAddress` is not.
 //!
-//! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
-//! code written anew for VIctory's loader), as carried in
-//! CuteBooty/victory-8gb and lobomfz/VIctory-xmem (0a4aadf, 25b1a09);
+//! Written by C-GDev (fork PR 613, 75fe122c; the idea from an earlier project's PR #1053,
+//! code written anew for an earlier fork's loader), as carried in
+//! two earlier forks (0a4aadf, 25b1a09);
 //! the `VICTORY_` switches renamed `DARPER_` for this tree.
 
 use std::collections::HashMap;
@@ -44,6 +44,9 @@ enum Mode {
     All,
     /// Only the intro.
     Intro,
+    /// None: the wrappers only tell frame generation's movie gate
+    /// (`DARPER_MOVIE_GATE=1`, `darper_gpu::moviegate`) when a movie plays.
+    Watch,
 }
 
 /// The intro's width, height and frame count; the title's other movies are
@@ -128,6 +131,9 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         }
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
+        } else if darper_core::switch::on("DARPER_MOVIE_GATE") {
+            // Frame generation pauses in movies: the wrappers say when one plays.
+            mode = Mode::Watch;
         }
         mode
     });
@@ -185,10 +191,15 @@ fn skipped(movie: *mut Movie) -> bool {
         let wanted = if mode == Mode::Intro as u8 {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
             first && (m.width, m.height, m.frames) == INTRO
+        } else if mode == Mode::Watch as u8 {
+            false
         } else {
             !looping || mode == Mode::All as u8
         };
-        let skip = m.frames > 0 && wanted;
+        // Not once the world is shown (as in Darper): a mission's movie is
+        // waited for by its script, and the screens in the world loop.
+        let skip = m.frames > 0 && wanted && darper_gpu::world_since().is_none();
+        darper_gpu::moviegate::bink_movie_opened();
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -213,7 +224,9 @@ fn skipped(movie: *mut Movie) -> bool {
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     if let Some(movies) = movies().as_mut() {
-        movies.remove(&(movie as usize));
+        if movies.remove(&(movie as usize)).is_some() {
+            darper_gpu::moviegate::bink_movie_closed();
+        }
     }
     forward(CLOSE, movie, a, b, c)
 }
@@ -223,6 +236,8 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
 macro_rules! wrapper {
     ($name:ident, $i:literal, $skipped:expr) => {
         extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+            // A sign of a movie playing (or held on its last frame).
+            darper_gpu::moviegate::note_bink_movie();
             if skipped(movie) {
                 return $skipped;
             }

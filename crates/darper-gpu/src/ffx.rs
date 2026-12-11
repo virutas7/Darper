@@ -1,7 +1,8 @@
 //! AMD's FidelityFX runtime on the host: the loader
 //! `amd_fidelityfx_loader_dx12.dll` and the effect libraries beside it
 //! (`amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`),
-//! from the folder `DARPER_FSR_PATH` names. FSR upscaling ([`crate::dlss`])
+//! from the folder `DARPER_FSR_PATH` names, else the one `darper get-fsr` filled, else `fsr\`
+//! beside `darper.exe` ([`amd_folder`]). FSR upscaling ([`crate::dlss`])
 //! and FSR frame generation ([`crate::dlssfg`]) call it through [`api`].
 //!
 //! The runtime is loaded and called by function pointer, not linked:
@@ -347,7 +348,7 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 }
 
 /// Loads a runtime once the host device is made: AMD's from
-/// `DARPER_FSR_PATH`, DittoSR's from `DARPER_DITTOSR_PATH` (else `dittosr\`
+/// [`amd_folder`], DittoSR's from `DARPER_DITTOSR_PATH` (else `dittosr\`
 /// beside `darper.exe`). Ok: the line to print, with the versions offered on
 /// this device; Err: why it is not there. Calling again returns the first
 /// answer.
@@ -363,20 +364,55 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
     Ok(beside.display().to_string())
 }
 
+/// The folder of AMD's runtime: the one `DARPER_FSR_PATH` names; else the folder
+/// `darper get-fsr` filled, once that fetch finished (`crate::fetched`); else `fsr\` beside
+/// `darper.exe` where its loader is there. `None`: none of them.
+pub fn amd_folder() -> Option<std::path::PathBuf> {
+    let named = std::env::var("DARPER_FSR_PATH").ok().filter(|p| !p.trim().is_empty());
+    let beside = crate::fetched::beside_exe("fsr")?;
+    amd_folder_from(named, crate::fetched::amd(), beside).ok().map(std::path::PathBuf::from)
+}
+
+/// [`amd_folder`] of what is named (`DARPER_FSR_PATH`'s value), the fetched folder (only
+/// given when its fetch finished) and `fsr\` beside the program (taken where the loader is in
+/// it, as at Darper's start: named, fetched, beside).
+fn amd_folder_from(named: Option<String>, fetched: Option<std::path::PathBuf>, beside: std::path::PathBuf) -> Result<String, String> {
+    if let Some(named) = named {
+        return Ok(named);
+    }
+    if let Some(fetched) = fetched {
+        return Ok(fetched.display().to_string());
+    }
+    if beside.join(crate::fetched::AMD_LOADER).is_file() {
+        return Ok(beside.display().to_string());
+    }
+    Err("DARPER_FSR_PATH unset, no download (`darper get-fsr`) and no fsr\\ folder beside the executable".to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn amds_runtime_is_the_named_then_the_fetched_then_the_one_beside() {
+    let root = crate::fetched::tests::scratch("amd-folder");
+    let beside = root.join("fsr");
+    let fetched = root.join("amd-fidelityfx");
+    assert!(amd_folder_from(None, None, beside.clone()).is_err(), "no loader beside");
+    crate::fetched::tests::put(&beside, &[crate::fetched::AMD_LOADER]);
+    assert_eq!(amd_folder_from(None, None, beside.clone()), Ok(beside.display().to_string()));
+    assert_eq!(amd_folder_from(None, Some(fetched.clone()), beside.clone()), Ok(fetched.display().to_string()));
+    assert_eq!(
+        amd_folder_from(Some(r"C:\named".to_owned()), Some(fetched), beside.clone()),
+        Ok(r"C:\named".to_owned())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
     match library {
         Library::Amd => {
-            let folder = match named("DARPER_FSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("fsr")?,
-            };
-            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-            if named("DARPER_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
-                return Err("DARPER_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
-            }
-            Ok(dll)
+            let folder = amd_folder_from(named("DARPER_FSR_PATH"), crate::fetched::amd(), beside_exe("fsr")?.into())?;
+            Ok(format!(r"{}\{}", folder.trim_end_matches(['\\', '/']), crate::fetched::AMD_LOADER))
         }
         Library::Ditto => {
             let folder = match named("DARPER_DITTOSR_PATH") {

@@ -49,8 +49,12 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 27] = [
     "DARPER_PRELOAD",
+    "DARPER_CLEAR_SHADERS",
+    "DARPER_FIRST_START_PRELOAD",
+    "DARPER_PORTED_HOLD",
+    "DARPER_WARM_BAD",
     "DARPER_KEEP_GRAPHICS_PIPELINES",
     "DARPER_KEEP_DRAWN_PIPELINES",
     "DARPER_KEEP_WORLD_LOAD",
@@ -69,6 +73,10 @@ const RUNTIME_ONLY: [&str; 19] = [
     "DARPER_STACKS",
     "DARPER_STACKS_AT_KILL",
     "DARPER_TITLE_WATCHDOG",
+    "DARPER_COMMIT_FLOOR_MB",
+    "DARPER_MEMORY_FLOOR_MB",
+    "DARPER_COMPILE_MEMORY",
+    "DARPER_COMMIT_GROWTH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["DARPER_PRELOAD_", "DARPER_LOG_"];
@@ -661,7 +669,8 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "DARPER_PRELOAD", "DARPER_PRELOAD_FLUSH_S", "DARPER_KEEP_GRAPHICS_PIPELINES", "DARPER_KEEP_DRAWN_PIPELINES",
+            "DARPER_PRELOAD", "DARPER_PRELOAD_FLUSH_S", "DARPER_PRELOAD_JOBS", "DARPER_CLEAR_SHADERS",
+            "DARPER_FIRST_START_PRELOAD", "DARPER_PORTED_HOLD", "DARPER_WARM_BAD", "DARPER_KEEP_GRAPHICS_PIPELINES", "DARPER_KEEP_DRAWN_PIPELINES",
             "DARPER_KEEP_WORLD_LOAD", "DARPER_QUAD_PREWARM", "DARPER_QUAD_VARIANT_WAIT", "DARPER_PIPELINE_BLOBS_MEMORY_MB",
             "DARPER_PIPELINE_WAIT_MS", "DARPER_PIPELINE_HOLD_PRIORITY", "DARPER_WORKER_STACK_MB", "DARPER_LOG",
             "DARPER_LOG_FILE", "DARPER_CARD_TIMES", "DARPER_WARM_MANIFEST", "darper_log", "PATH", "DARPERX",
@@ -722,6 +731,15 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+    }
+
+    /// The compile memory guard's switches (`crate::memguard`) change no
+    /// blob's name: a floor set for one run keeps the warm manifest.
+    #[test]
+    fn the_compile_memory_switches_are_runtime_only() {
+        for name in ["DARPER_COMMIT_FLOOR_MB", "DARPER_MEMORY_FLOOR_MB", "DARPER_COMPILE_MEMORY", "DARPER_COMMIT_GROWTH"] {
+            assert!(!affects_blobs(OsStr::new(name)), "{name}");
         }
     }
 

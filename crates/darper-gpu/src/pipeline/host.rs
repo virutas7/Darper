@@ -876,6 +876,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Put off by the memory guard: made again later (`crate::memguard`).
+                Err(_) if crate::memguard::deferred() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -932,7 +934,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if super::blobs::passed_over() || crate::memguard::deferred() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -1035,7 +1037,8 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
+            // (Put off by the memory guard: not made again without the stage, but later.)
+            || super::blobs::passed_over() || crate::memguard::deferred(),
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();
@@ -1048,7 +1051,8 @@ impl HostPipeline {
                 }
                 pso
             }
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`); or the memory
+            // guard put it off (`crate::memguard`), and it is made again later.
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");

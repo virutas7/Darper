@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Its part in the stand-ins for traced light (`crate::ambient`, `crate::mirror`).
+    pub(crate) lighting: crate::ambient::Parts,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                lighting: crate::ambient::Parts::of(stage, bytes),
             })
         })
         .clone()
@@ -390,6 +393,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        lighting: Default::default(),
     }))
 }
 
@@ -606,6 +610,26 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// For the benchmark record (`crate::bench`), monotonic totals: host
+/// pipelines made without a blob and their µs, loaded from their blobs and
+/// their µs (from the lookup).
+pub(crate) fn library_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [&blobs::MADE, &blobs::MAKE_US, &blobs::LOADED, &blobs::LOAD_US].map(|a| a.load(Relaxed))
+}
+
+/// Host pipelines loaded from the library and compiled so far (Darper's RAM
+/// trim, `crate::ramtrim`: a slice stops when it moved).
+pub(crate) fn made_so_far() -> u64 {
+    make::made_so_far()
+}
+
+/// Whether the display driver is busy with pipelines: some are queued or
+/// being made (`crate::ramtrim` leaves its cache files alone meanwhile).
+pub(crate) fn driver_busy() -> bool {
+    making() > 0 || make::making_now() > 0
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -963,6 +987,7 @@ pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+pub mod preload;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

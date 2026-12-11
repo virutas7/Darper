@@ -25,7 +25,7 @@ impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
-        let cache_dir = env_path("DARPER_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
+        let cache_dir = env_path("DARPER_CACHE_DIR").map_or_else(|| default_dir("cache-next"), Ok)?;
         let data_dir = env_path("DARPER_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("DARPER_GAME_DIR"), cache_dir, data_dir })
     }
@@ -96,7 +96,8 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/darper/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/darper/<name>` (elsewhere the XDG or home cache). The
+/// cache is `cache-next`: the older Darper keeps other formats under `cache`.
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))

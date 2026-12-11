@@ -32,6 +32,13 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+// Darper's other controllers (F1 > Controls): generic HID pads and the
+// Stadia controller, where XInput reads the pads (`host`).
+mod generic;
+mod stadia;
+// Darper's MAP KEY SPEED (F1 > Controls, `DARPER_KEY_STICK_MENU`).
+mod keymenu;
+pub use keymenu::set_key_stick_menu;
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -186,16 +193,16 @@ const ASYNC_ENUMERATION: u32 = 1;
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
-const B: u32 = 0x8;
+pub(crate) const A: u32 = 0x4;
+pub(crate) const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
-const UP: u32 = 0x40;
-const DOWN: u32 = 0x80;
+pub(crate) const UP: u32 = 0x40;
+pub(crate) const DOWN: u32 = 0x80;
 const LEFT: u32 = 0x100;
 const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
+pub(crate) const LEFT_SHOULDER: u32 = 0x400;
+pub(crate) const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
@@ -227,6 +234,41 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+/// The pads an outside tool sets through the remote block
+/// (`DARPER_REMOTE`, `darper_gpu::remote`), over what the host gave. Runs
+/// in [`Hub::poll`], on the layer's poll thread, and once on the thread that
+/// starts the hub (that first call may open the block): a record reaches the
+/// title within one poll, not at a fixed point of its frame. Nothing without
+/// the switch (or in a build without the `bench-remote` feature). True while
+/// any slot is scripted.
+fn remote_pads(pads: &mut [Option<PadState>; PADS]) -> bool {
+    use darper_gpu::remote::{self, Slot};
+    const _: () = assert!(remote::PADS == PADS);
+    let Some(slots) = remote::poll_pads() else {
+        return false;
+    };
+    let mut scripted = false;
+    for (pad, slot) in pads.iter_mut().zip(slots) {
+        match slot {
+            Slot::Real => {}
+            Slot::Empty => *pad = None,
+            Slot::Scripted(r) => {
+                scripted = true;
+                *pad = Some(PadState {
+                    buttons: r.buttons,
+                    left_trigger: r.left_trigger,
+                    right_trigger: r.right_trigger,
+                    left_x: r.left_x,
+                    left_y: r.left_y,
+                    right_x: r.right_x,
+                    right_y: r.right_y,
+                })
+            }
+        }
+    }
+    scripted
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -412,6 +454,16 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+    .scaled_in_menus()
+}
+
+impl PadState {
+    /// MAP KEY SPEED (`keymenu`): both sticks, which only keys push here,
+    /// slower in menus and on the map.
+    fn scaled_in_menus(self) -> PadState {
+        let moved = [self.left_x, self.left_y, self.right_x, self.right_y].iter().any(|&v| v != 0.0);
+        if moved { keymenu::scale(self, keymenu::now(), true) } else { self }
+    }
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -429,14 +481,59 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`darper_gpu::overlay::perf`): each
-/// press shows the next size or hides the panel.
-/// The title is not given the key.
+/// The performance panel's keys (`darper_gpu::overlay::perf`): F9 shows
+/// the next size or hides the panel; F3, Darper's stats key, shows the
+/// largest panel or hides it. The title is given neither key.
+/// `DARPER_SKIP_START=1` (off unless set; F1 > Display and info > Skip start
+/// screen): the title's start screen, where it waits for A (Enter on the
+/// keyboard) before it loads anything, is answered for the player. A is held
+/// for [`start_press::HELD`] once every [`start_press::EVERY`] on the pads the
+/// title sees (the stand-in too), from the first poll until the world is first
+/// shown (`darper_gpu::world_since`), and not while the F1 menu is open.
+mod start_press {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    /// One press in every period of this length.
+    pub(super) const EVERY: Duration = Duration::from_secs(2);
+    /// How long each press is held: the end of each period, so the first
+    /// poll is never a button already down.
+    pub(super) const HELD: Duration = Duration::from_millis(200);
+
+    /// Whether this poll presses A (read by the stand-in pad).
+    pub(super) static NOW: AtomicBool = AtomicBool::new(false);
+
+    fn asked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("DARPER_SKIP_START").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("the start screen is answered for the player: A every 2 s until the world is shown (DARPER_SKIP_START=1)");
+            }
+            on
+        })
+    }
+
+    /// Whether A is down `since` the first poll. Pure, for testing.
+    pub(super) fn down(since: Duration, world_shown: bool, menu_open: bool) -> bool {
+        !world_shown && !menu_open && since.as_millis() % EVERY.as_millis() >= (EVERY - HELD).as_millis()
+    }
+
+    /// Whether this poll presses A.
+    pub(super) fn now(menu_open: bool) -> bool {
+        static START: OnceLock<Instant> = OnceLock::new();
+        asked() && down(START.get_or_init(Instant::now).elapsed(), darper_gpu::world_since().is_some(), menu_open)
+    }
+}
+
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+    const F3: u8 = 0x72;
     // (The panel also reads the key itself now and then, for when the title does not poll.)
     darper_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    darper_gpu::overlay::perf::stats_key(keys.iter().any(|k| k.virtual_key == F3));
+    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F3);
     keys
 }
 
@@ -471,10 +568,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Virtual keys: F1 and F10 (the menu), F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
     // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
+    const KEYS: [(u8, u32); 16] = [
+        (0x70, menu::TOGGLE),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -680,7 +778,7 @@ fn kind(index: usize) -> u32 {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..4].copy_from_slice(b"darper");
+        id[..6].copy_from_slice(b"darper");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -933,6 +1031,8 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            // An outside tool's pads (`DARPER_REMOTE`), on this poll thread.
+            remote_pads(&mut pads);
             // `DARPER_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -952,6 +1052,19 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || darper_gpu::pipeline::holding_input();
+        // `DARPER_PAUSE_IDLE_SECS`: the player's input wakes the idle power saver.
+        if !keys.is_empty() || pads.iter().flatten().any(PadState::pressed) {
+            darper_gpu::pauseidle::note_input();
+        }
+        // `DARPER_SKIP_START`: A pressed for the player at the start screen.
+        let press = start_press::now(blocked);
+        start_press::NOW.store(press, std::sync::atomic::Ordering::Relaxed);
+        let mut pads = pads;
+        if press {
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons |= A;
+            }
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1015,7 +1128,8 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let pressed = !blocked && start_press::NOW.load(std::sync::atomic::Ordering::Relaxed);
+        let fallback = (!any_pad).then(|| PadState { buttons: if pressed { A } else { 0 }, ..PadState::default() });
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1187,7 +1301,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        if mouse::darper_active() { mouse::darper::note_pad_read(now()); }
+    }
     result
 }
 
@@ -1795,6 +1912,8 @@ mod host {
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
                 }
+                // Then the generic pads and the Stadia controller (F1 > Controls).
+                super::generic::others_into(&mut self.ps_cache);
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1924,7 +2043,7 @@ mod host {
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
 /// ends the hold within a second. Without the switch no page is mapped and nothing changes.
 ///
-/// Ported from Darner / Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0.
+/// Ported from Darper / Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0.
 mod menu_share {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1990,3 +2109,23 @@ mod menu_share {
         MENU_BUTTONS
     }
 }
+
+    /// `DARPER_SKIP_START`: one press at the end of every period, a button
+    /// up at the first poll, and none once the world shows or while the F1
+    /// menu is open.
+    #[test]
+    fn the_start_screen_press_is_a_pulse_until_the_world() {
+        use start_press::{EVERY, HELD, down};
+        let ms = Duration::from_millis;
+        assert!(!down(ms(0), false, false));
+        assert!(!down(EVERY - HELD - ms(1), false, false));
+        assert!(down(EVERY - HELD, false, false));
+        assert!(down(EVERY - ms(1), false, false));
+        assert!(!down(EVERY, false, false));
+        assert!(down(EVERY * 5 - ms(1), false, false));
+        let polls: Vec<bool> = (0..EVERY.as_millis() as u64).step_by(8).map(|t| down(ms(t), false, false)).collect();
+        assert_eq!(polls.iter().filter(|&&d| d).count(), (HELD.as_millis() / 8) as usize);
+        assert_eq!(polls.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+        assert!(!down(EVERY - ms(1), true, false));
+        assert!(!down(EVERY - ms(1), false, true));
+    }

@@ -2580,7 +2580,8 @@ fn hand_out_resource(
     // binds there are the piece's buffer's.
     if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        // (Whether shaders may write it, for `DARPER_WC_BAR=3`.)
+        crate::shadow::register(at, resource.data() as u64, desc.width, desc.flags & 0x4 != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }

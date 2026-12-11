@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-REPO = "darpercity/darper"
+REPO = "TrustNo1/Darper"
 MARKER = "<!-- darper-related-prs -->"
 HUB_LIMIT = 8
 BIG_PR_FILES = 40

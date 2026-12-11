@@ -1,8 +1,8 @@
 # Windows Launcher Templates (KB+M, Xbox, PlayStation)
 
-Ready-to-use, pure-ASCII `.bat` launchers for the root of a DarperCity `Darper\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
+Ready-to-use, pure-ASCII `.bat` launchers for the root of a Darper `Darper\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
 
-Each launcher pairs the right input mode (`DARPER_CONTROLS`) with matching on-screen button prompts (`DARPER_PROMPTS`) and writes timestamped logs under `logs\`. When the game ends with a code other than `0`, the play launchers run `bin\darper.exe zip-logs` and print the path of the zip to attach to a report. The console window of each play launcher is titled `DarperCity - Series S/X (...)`; folder, file and `DARPER_*` variable names are unchanged.
+Each launcher pairs the right input mode (`DARPER_CONTROLS`) with matching on-screen button prompts (`DARPER_PROMPTS`) and writes timestamped logs under `logs\`. When the game ends with a code other than `0`, the play launchers run `bin\darper.exe zip-logs` and print the path of the zip to attach to a report. The console window of each play launcher is titled `Darper - Series S/X (...)`; folder, file and `DARPER_*` variable names are unchanged.
 
 ## Quick Usage
 

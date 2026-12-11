@@ -209,7 +209,7 @@ fn view_stride(view: &View) -> Option<u32> {
 
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`darper_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
+/// the stride; 0 for any other view. (an earlier fork 4243a96a, by cool_fox
 /// 9a6c829d6.)
 fn view_kind(view: &View) -> u32 {
     use darper_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
@@ -3537,8 +3537,8 @@ fn constant_bytes(size: u32) -> u32 {
 /// on AMD (RX 9070 XT) it writes over a CPU descriptor entry in a
 /// GPU-invisible heap, and the later copy faults. A sampler is never read
 /// through a view-heap slot, so give a null view there instead.
-/// Ported from ReVIctory c8e29fa (staticman256, 2026-12-03,
-/// victory-gpu/src/descriptor/host.rs).
+/// Ported from an earlier fork c8e29fa (staticman256, 2026-12-03,
+/// its descriptor/host.rs).
 fn sampler_in_views(view: &View, place: &'static str) -> bool {
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         return false;
@@ -3707,7 +3707,8 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            // With F1's texture LOD bias on it (`crate::mip_bias`; off: as it came).
+            let desc = crate::mip_bias::adjust(crate::sampler::console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

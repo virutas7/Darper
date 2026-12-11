@@ -25,7 +25,7 @@ use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
-// Port of VIctory's constrained-before-quiesced delivery. A desktop host
+// Port of an earlier fork's constrained-before-quiesced delivery. A desktop host
 // does not deliver the constrained notification on a title window close.
 type Registration = (usize, Routine, usize);
 struct Subscribers {
@@ -283,8 +283,14 @@ fn hook(hwnd: HWND) {
                 .insert(hwnd as usize, replaced);
         }
     }
+    // The game's own icon on its window and the taskbar (`super::icon`), not darper.exe's.
+    // SAFETY: a plain query on a window of this thread.
+    if unsafe { wm::GetParent(hwnd) }.is_null() {
+        super::icon::start(hwnd);
+    }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    super::ime::english_layout(hwnd);
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -294,6 +300,8 @@ fn detach_ime(hwnd: HWND) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
         std::env::var("DARPER_IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
+            // Darper's ENGLISH KEYBOARD detaches it in any case.
+            || super::ime::wanted()
     });
     if !enabled || hwnd.is_null() {
         return;
@@ -338,6 +346,7 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+        super::ime::english_layout(hwnd);
     }
     if darper_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
@@ -462,6 +471,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     darper_gpu::pipeline::save_pipeline_cache();
+    // The frame CSV (`DARPER_BENCH_CSV`) has its own writer thread: its last rows.
+    darper_gpu::flush_frame_csv_on_exit();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -50,6 +50,22 @@ fn reverb_enabled_value(value: Option<&str>) -> bool {
     })
 }
 
+/// What the computed convolutions are scaled by: `DARPER_DSP_GAIN`, else 1
+/// (Darper's WORLD SPEAKER VOLUME, F1 > Display and info). Darper scales its
+/// own convolver by 2 (TVs and calls sounded quiet there); this base's
+/// convolution keeps its own loudness unless the player asks for more, until an
+/// A/B says otherwise.
+const GAIN: f32 = 1.0;
+
+fn gain_of(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(GAIN)
+}
+
+fn gain() -> f32 {
+    static GAIN_SET: OnceLock<f32> = OnceLock::new();
+    *GAIN_SET.get_or_init(|| gain_of(std::env::var("DARPER_DSP_GAIN").ok().as_deref()))
+}
+
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -259,7 +275,7 @@ pub extern "system" fn XDspSubmitCommand(
                 )
             };
             if reverb_enabled() {
-                conv.process(input, output, command.gains);
+                conv.process(input, output, command.gains.map(|g| g * gain()));
             } else {
                 dry_passthrough(input, output, command.gains);
             }
@@ -320,6 +336,14 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    #[test]
+    fn the_convolution_gain_is_one_unless_set() {
+        assert_eq!(gain_of(None), 1.0);
+        assert_eq!(gain_of(Some(" 1.5 ")), 1.5);
+        assert_eq!(gain_of(Some("x")), 1.0);
+        assert_eq!(gain_of(Some("-1")), 1.0);
+    }
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
@@ -440,7 +464,8 @@ mod tests {
 
         for (i, &sample) in output.iter().enumerate() {
             let n = (BLOCK_SIZE + i) as f32;
-            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            // (The command's ramp, scaled by `DARPER_DSP_GAIN`, 1 unless set.)
+            let gain = (0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32)) * super::gain();
             let expected = 2.0
                 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
                 * IFFT_SCALE

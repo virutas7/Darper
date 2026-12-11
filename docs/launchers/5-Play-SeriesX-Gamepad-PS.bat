@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title DarperCity - Series X (PlayStation DualSense/DS4)
+title Darper - Series X (PlayStation DualSense/DS4)
 set "DARPER_ROOT=%~dp0"
 if "%DARPER_ROOT:~-1%"=="\" set "DARPER_ROOT=%DARPER_ROOT:~0,-1%"
 

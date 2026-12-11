@@ -46,7 +46,7 @@ impl Guest {
     fn create(&self) -> Arc<Shadow> {
         let address = self.address();
         wcheap::creating(0x80, 0x10, true, false);
-        shadow::register(1, address as u64, SIZE as u64);
+        shadow::register(1, address as u64, SIZE as u64, false);
         wcheap::create_ended(true);
         let shadow =
             shadow::find(address as u64, SIZE as u64).expect("GPU copy of the guest object");

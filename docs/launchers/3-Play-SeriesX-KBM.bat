@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title DarperCity - Series X (Keyboard + Mouse)
+title Darper - Series X (Keyboard + Mouse)
 set "DARPER_ROOT=%~dp0"
 if "%DARPER_ROOT:~-1%"=="\" set "DARPER_ROOT=%DARPER_ROOT:~0,-1%"
 

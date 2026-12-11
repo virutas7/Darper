@@ -6,8 +6,8 @@
 //! shared slots and mixed access. Compare median elapsed_ms and failed
 //! try-lock counts across modes within each pattern. This measures CPU
 //! lock contention only. Two warm-up rounds are excluded from the CSV.
-// Compare the actual Darper 64-stripe map with Darner-derived 1024/16384 caps.
-// Adapted from Darner scripts/rtx3070/descriptor_locks.rs.
+// Compare the actual Darper 64-stripe map with Darper-derived 1024/16384 caps.
+// Adapted from Darper scripts/rtx3070/descriptor_locks.rs.
 #[allow(dead_code)]
 #[path = "../crates/darper-gpu/src/descriptor/host/stripes.rs"]
 mod plan;

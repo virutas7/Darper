@@ -1,22 +1,17 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
-//! picture in a plum gradient, the tabs along the top, the rows of the tab
-//! on the left and what the row picked does on the right. The rows, their
-//! values and what changing them does are the menu's (`super::menu`); this
-//! file says which tab and section a row is in and how it all looks.
-//!
-//! Painted on the processor with GDI (Bahnschrift and Verdana) into a
-//! picture the size of the output only when something changes, and blended
-//! over the game by each pixel's alpha (`darper_gpu::overlay`): the
-//! background 20% see-through, the text and the controls solid. The layout
-//! is that of a 1920 x 1080 reference, scaled and kept in a 16:9 area in
-//! the middle. M switches to the classic panel; if the picture cannot be
-//! painted the classic panel is shown instead.
+//! The settings menu's look, as Darper's F1 menu draws it (`darper_gpu::overlay::dmenu`, from
+//! Darper's own menu): the tabs along the top, the rows of the tab on the left, what the row
+//! picked does and the values it takes on the right. The rows, their values and what
+//! changing them does are the menu's (`super::menu`); this file says which tab and section a
+//! row is in and hands what the box shows to Darper's painter, which paints a picture the
+//! size of the box only when something changes; the overlay blends it over the middle of the
+//! game's picture. M switches to the classic panel; if the picture cannot be painted the
+//! classic panel is shown instead.
 
-use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use darper_game::settings::{Page, When};
+
+use darper_gpu::overlay::dmenu;
 
 use crate::modules::gameinput::mouse;
 
@@ -36,13 +31,21 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// The left mouse button was down at the last poll (a click is its press).
+    mouse_down: bool,
+    /// Where the mouse was at the last poll: hover picks a row only when it moved.
+    last_cursor: Option<(u32, u32)>,
+    /// The tab under the mouse (lit).
+    hover_tab: Option<usize>,
+    /// The list's first row on a tab, as last painted or as the wheel put it, and whether the
+    /// picked row may be off it (the wheel moved the page): `dmenu::MenuView::top`.
+    top: Option<(usize, usize, bool)>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
     Opt(usize),
-    Style,
     Console,
     See,
     /// The size of the new look's text.
@@ -55,10 +58,36 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
-    /// Starts the game again (two presses).
-    Restart,
+    /// Starts the game again (two presses): at once (`look.restart`), after
+    /// preloading the shaders (`look.preload`) or after clearing them
+    /// (`look.clear_shaders`); the text keys' prefix.
+    Restart(&'static str),
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Darper's DARPER FOLDER (`false`) and SHADER CACHE FOLDER (`true`) rows
+    /// (`super::tools`, `darper_core::folders`).
+    Folder(bool),
+    /// Darper's Tools actions (`super::tools`): reset all to play defaults,
+    /// export and import the game's save, auto-detect run again, zip logs
+    /// for a bug report, close, save and close the game, save.
+    ResetAll,
+    ExportSave,
+    ImportSave,
+    AutoDetect,
+    ZipLogs,
+    Close,
+    SaveQuit,
+    SaveNow,
+    /// Darper's MOUSE AND KEYBOARD: `enabled` in `controls.ini`, at once.
+    Mnk,
+    /// One of Darper's KEY BINDINGS: a control of `mouse::CONTROLS`; Enter,
+    /// then a key or mouse button puts it on it.
+    Bind(usize),
+    /// The key layout (`mouse::Profile`: classic, modern, custom), at once.
+    Profile,
+    /// An action: every key, the mouse's sensitivity and its switches back to
+    /// their defaults (`mouse::reset_defaults`), on a second press.
+    ResetControls,
 }
 
 struct Section {
@@ -74,60 +103,257 @@ struct Tab {
 /// The tested options' places: tab, then its sections and their keys. A
 /// key that is not an option is passed over; `*style` is the menu's style.
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    // Darper's F1 order: picture, screen effects, lighting, memory, frame
+    // generation, display and info, stats panel, controls, tools.
     (
-        "look.tab.display",
+        "look.tab.picture",
+        // Darper's Picture rows in Darper's order (`super::picture`): PRESETS (the
+        // base's reversible performance preset beside it), RESOLUTION, CONSOLE, ASPECT
+        // RATIO, DLSS, FRAME RATE CAP, REFLEX, GPU, DLSS MODEL, SHARPEN AMOUNT,
+        // SHARPENER, TEXTURE LOD BIAS; the base's own beside the Darper row
+        // nearest them.
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
-        ],
-    ),
-    (
-        "look.tab.controls",
-        &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
-        ],
-    ),
-    (
-        "look.tab.hud",
-        &[
-            ("look.section.indicators", &["+advisor"]),
+            ("look.section.presets", &["+picture_preset", "+graphics_preset"]),
             (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+                "look.section.output",
+                &["resolution", "*console", "+aspect_ratio", "+stretch", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "+adapter"],
             ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
+            ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
+            ("look.section.detail", &["+mip_bias", "taa"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
+    ),
+    (
+        "look.tab.effects",
+        &[
+            (
+                "look.section.effects",
+                &["+vignette", "+aim_vignette", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+weather"],
+            ),
+            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+        ],
+    ),
+    (
+        "look.tab.lighting",
+        &[(
+            "look.section.image",
+            &[
+                "+light_estimate",
+                "+shadow_lift",
+                "exposure",
+                "gamma",
+                "+neutral_probe",
+                "+reflection_estimate",
+                "+fog_cap",
+                "+water_light",
+                "+leave_out",
+                "+distant_rt_shadows",
+                "+repainted_textures",
+                "+chroma_scrub",
+                "+mirror_light",
+            ],
+        )],
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.memory", &["+card_budget", "+stream_budget", "*heap", "+rebar", "nvapi_cvv"]),
+            // Darper's Memory rows: its texture quality is the base's texture
+            // detail (one row); the rest from `extra::STARTS`.
+            ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
+            ("look.section.texture_memory", &["texture_detail", "+texture_pass_budget"]),
+            ("look.section.ram", &["+ram_trim", "+pipeline_release", "+audio_heap_lock"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend", "+fsr4_int8", "+movie_gate"]),
+            ("look.section.compat", &["+mfg_unlocker", "+force_mfg_rtx40"]),
+        ],
+    ),
+    (
+        "look.tab.display",
+        &[
+            // Darper's order: what is on the screen, then the window, the start and the rest.
+            ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
+            ("look.section.hud", &["hud_placement", "hud_scale"]),
+            ("look.section.language", &["language"]),
+            ("look.section.output", &["+display_mode", "+hdr", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
+            ("look.section.power", &["+keep_awake", "+pause_idle"]),
+            ("look.section.sound", &["+dsp_gain"]),
+        ],
+    ),
+    (
+        "look.tab.stats",
+        &[
+            (
+                "look.section.panels",
+                &[
+                    "+panel_shown",
+                    "+perf_overlay",
+                    "+stats_see",
+                    "+stats_fps",
+                    "+stats_game",
+                    "+stats_picture",
+                    "+stats_gpu",
+                    "+stats_memory",
+                    "+stats_cpu",
+                    "+stats_specs",
+                    "+stats_graphs",
+                    "+stats_cost",
+                    "+panel_scale",
+                    "+panel_opacity",
+                    "+panel_color",
+                ],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+        ],
+    ),
+    (
+        "look.tab.controls",
+        &[
+            // Darper's Controls page: CONTROLS, MOUSE AND KEYBOARD, MOUSE CAPTURE,
+            // ENGLISH KEYBOARD; the mouse's rows with DIRECT MOUSE AIM and MAP KEY
+            // SPEED; the pads' with OTHER CONTROLLERS and STADIA CONTROLLER; and
+            // KEY BINDINGS' list (`fill_bindings`).
+            ("look.section.input", &["+controls", "*mnk", "+mouse_capture", "+english_keyboard"]),
+            (
+                "look.section.mouse",
+                &["+sensitivity", "+native_mouse", "+invert_y", "+lmb_melee", "+menu_mouse", "+wheel_invert",
+                    "+wheel_sensitivity", "+map_drag_invert", "+map_drag_sensitivity", "+map_key_speed"],
+            ),
+            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+wheel_hold"]),
+            ("look.section.binding_options", &["+bindings_only"]),
+            (
+                "look.section.pad",
+                &[
+                    "+prompts",
+                    "+dualsense",
+                    "+ds_triggers",
+                    "+ds_trigger_strength",
+                    "+ds_lightbar",
+                    "+ds_haptics",
+                    "+haptics_gain",
+                    "+generic_pads",
+                    "+hid_pads",
+                ],
+            ),
+            (BINDINGS, &[]),
+        ],
+    ),
+    (
+        "look.tab.tools",
+        &[
+            ("look.section.menu", &["*see", "*text", "*export", "*import"]),
+            ("look.section.folders", &["*home_folder", "*cache_folder"]),
+            ("look.section.shaders", &["*preload", "+preload_workers", "*clear_shaders"]),
+            // Darper's ACTIONS, in its order (the base's restart is its SAVE AND RESTART NOW).
+            (
+                "look.section.actions",
+                &["*reset_all", "*export_save", "*import_save", "*auto_detect", "*zip_logs", "*close", "*save_quit", "*restart", "*save_now"],
+            ),
+        ],
+    ),
+    // Darper's last tab (`super::advanced`), its rows in Darper's order.
+    (
+        "look.tab.advanced",
+        &[
+            (
+                "look.section.renderer",
+                &[
+                    "+early_depth",
+                    "+relay",
+                    "+card_steps",
+                    "+placed_fills",
+                    "+narrow_barriers",
+                    "+indirect_batch",
+                    "+card_buffers_min_kb",
+                    "+port_constants",
+                    "+thin",
+                    "+join_parts",
+                    "+async_submit",
+                    "+recording_threads",
+                    "+bake_flush_narrow",
+                ],
+            ),
+            ("look.section.title_fixes", &["+rain_range", "+record_guard", "+skip_title_asserts"]),
         ],
     ),
 ];
 
+/// The section of KEY BINDINGS (Darper's): a row per control of
+/// `mouse::CONTROLS`, filled in by [`fill_bindings`].
+const BINDINGS: &str = "look.section.bindings";
+
+/// The rows of KEY BINDINGS' section: the key layout (the classic F10
+/// Controls tab's profile), every control the keys and mouse buttons can be
+/// put on, then the action that resets them all (its Reset defaults).
+fn fill_bindings(tabs: &mut [Tab], profile: mouse::Profile) {
+    for section in tabs.iter_mut().flat_map(|t| t.sections.iter_mut()).filter(|s| s.title == BINDINGS) {
+        section.items = std::iter::once(Item::Profile)
+            .chain(mouse::CONTROLS.iter().enumerate()
+                .filter(|(_, meta)| mouse::supports_binding(profile, meta.key))
+                .map(|(i, _)| Item::Bind(i)))
+            .chain(std::iter::once(Item::ResetControls))
+            .collect();
+    }
+}
+
+/// The key layouts' names, in `mouse::Profile::ALL`'s order.
+fn profile_name(p: mouse::Profile) -> &'static str {
+    t(match p {
+        mouse::Profile::Darper => "look.profile.darper",
+        mouse::Profile::Classic => "look.profile.classic",
+        mouse::Profile::Modern => "look.profile.modern",
+        mouse::Profile::Custom => "look.profile.custom",
+    })
+}
+
+fn profile_index() -> usize {
+    mouse::Profile::ALL.iter().position(|&p| p == mouse::profile()).unwrap_or(0)
+}
+
+/// The key layout set (live, kept in `controls.ini`), as the classic tab does.
+fn set_profile(s: &mut State, to: usize) {
+    let p = mouse::Profile::ALL[to.min(mouse::Profile::ALL.len() - 1)];
+    if p == mouse::profile() {
+        return;
+    }
+    match mouse::set_profile(p) {
+        Ok(path) => println!("settings       menu: key layout -> {} ({})", p.as_str(), path.display()),
+        Err(e) => s.menu.note = Some(darper_core::i18n::format("look.mnk.not_saved", &[&e])),
+    }
+}
+
+/// Whether MOUSE AND KEYBOARD is fixed by what goes first: `DARPER_CONTROLS`
+/// (pad or mnk) or `DARPER_MNK`.
+fn mnk_fixed() -> Option<&'static str> {
+    if mouse::controls_mode() != mouse::ControlsMode::Auto {
+        Some("DARPER_CONTROLS")
+    } else if std::env::var_os("DARPER_MNK").is_some_and(|v| !v.is_empty()) {
+        Some("DARPER_MNK")
+    } else {
+        None
+    }
+}
+
+/// A control's keys as KEY BINDINGS shows them: none in the language shown.
+fn binding_shown(control: usize) -> String {
+    let shown = mouse::format_binding(mouse::CONTROLS[control].key);
+    if shown == "(unbound)" { t("look.bind.none").to_owned() } else { shown }
+}
+
 /// The untested options' tabs, by their keys.
 const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+
+/// The Darper tab each group of untested options sits in (as [`UNTESTED_TABS`]): the
+/// title's quality settings under Picture, its shadows and water under Lighting, its
+/// textures under Memory (where Darper keeps texture quality), each a section of its own
+/// named by the group.
+const UNTESTED_INTO: [&str; 4] = ["look.tab.picture", "look.tab.lighting", "look.tab.memory", "look.tab.lighting"];
 
 fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
@@ -163,9 +389,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
-                            }
                             if k == "*see" {
                                 return Some(Item::See);
                             }
@@ -176,7 +399,16 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Heap);
                             }
                             if k == "*restart" {
-                                return Some(Item::Restart);
+                                return Some(Item::Restart("look.save_restart"));
+                            }
+                            if let Some(item) = tools_item(k) {
+                                return Some(item);
+                            }
+                            if k == "*preload" {
+                                return Some(Item::Restart("look.preload"));
+                            }
+                            if k == "*clear_shaders" {
+                                return Some(Item::Restart("look.clear_shaders"));
                             }
                             if k == "*export" {
                                 return Some(Item::Export);
@@ -186,6 +418,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
+                            }
+                            if k == "*mnk" {
+                                return Some(Item::Mnk);
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
@@ -202,6 +437,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    fill_bindings(&mut tabs, mouse::profile());
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -214,14 +450,97 @@ fn tabs(s: &State) -> Vec<Tab> {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    for ((title, into), items) in UNTESTED_TABS.iter().zip(UNTESTED_INTO).zip(untested) {
+        match tabs.iter_mut().find(|t| t.name == into) {
+            Some(tab) => tab.sections.push(Section { title, items }),
+            None => tabs.push(Tab { name: title, sections: vec![Section { title, items }] }),
+        }
     }
+    // What the menu does (restart, preload, export...): buttons under the list on every tab,
+    // as Darper shows its actions, and in no section of their own.
+    let mut actions = Vec::new();
     for t in &mut tabs {
+        for section in &mut t.sections {
+            actions.extend(section.items.iter().copied().filter(is_action));
+            section.items.retain(|i| !is_action(i));
+        }
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
+    if !actions.is_empty() {
+        for t in &mut tabs {
+            t.sections.push(Section { title: ACTIONS, items: actions.clone() });
+        }
+    }
     tabs
+}
+
+/// The section of the actions (drawn as buttons, with no heading).
+const ACTIONS: &str = "look.section.actions";
+
+/// The note of a `STARTS` row this build cannot act on yet (Darper's feature not in it):
+/// shown dimmed, with the note in place of its help; none for a row that works.
+/// Lighting rows that do nothing with the ray tracing the menu shows are dimmed too, live:
+/// they open as soon as the Ray tracing row is set OFF.
+fn waiting(s: &State, i: usize) -> Option<&'static str> {
+    if super::advanced::waiting(i) {
+        return Some("look.start.waiting");
+    }
+    let key = super::extra::STARTS[i].key;
+    super::extra::not_in_build(key)
+        .or_else(|| super::lighting::locked_note(key))
+        .or_else(|| super::lighting::rays_note(s, key))
+}
+
+/// Whether a row is something the menu does rather than a setting: shown as a button.
+fn is_action(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Restart(_)
+            | Item::Export
+            | Item::Import
+            | Item::ResetAll
+            | Item::ExportSave
+            | Item::ImportSave
+            | Item::AutoDetect
+            | Item::ZipLogs
+            | Item::Close
+            | Item::SaveQuit
+            | Item::SaveNow
+    )
+
+}
+
+/// Darper's Tools rows by their `LAYOUT` keys.
+fn tools_item(key: &str) -> Option<Item> {
+    Some(match key {
+        "*home_folder" => Item::Folder(false),
+        "*cache_folder" => Item::Folder(true),
+        "*reset_all" => Item::ResetAll,
+        "*export_save" => Item::ExportSave,
+        "*import_save" => Item::ImportSave,
+        "*auto_detect" => Item::AutoDetect,
+        "*zip_logs" => Item::ZipLogs,
+        "*close" => Item::Close,
+        "*save_quit" => Item::SaveQuit,
+        "*save_now" => Item::SaveNow,
+        _ => return None,
+    })
+}
+
+/// The label, value and help key prefix of a Darper Tools action.
+fn tools_action(item: Item) -> Option<&'static str> {
+    Some(match item {
+        Item::ResetAll => "look.reset_all",
+        Item::ExportSave => "look.export_save",
+        Item::ImportSave => "look.import_save",
+        Item::AutoDetect => "look.auto",
+        Item::ZipLogs => "look.zip_logs",
+        Item::Close => "look.close",
+        Item::SaveQuit => "look.save_quit",
+        Item::SaveNow => "look.save_now",
+        _ => return None,
+    })
 }
 
 fn rows(tab: &Tab) -> Vec<Item> {
@@ -232,22 +551,28 @@ fn t(key: &str) -> &str {
     darper_core::i18n::text(key)
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        // (PRESETS is stepped and applied by its own keys.)
+        Item::Start(i) if super::picture::is_preset(i) => None,
+        Item::Start(i) if !super::extra::fixed(i) && waiting(s, i).is_none() => Some((super::extra::STARTS[i].values.len(), super::picture::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::Folder(cache) if !super::tools::folder_fixed(cache) => {
+            let choices = super::tools::folder_choices(cache);
+            Some((choices.len(), super::tools::folder_at(cache, &choices)))
+        }
+        Item::Mnk if mnk_fixed().is_none() => Some((2, usize::from(mouse::live_enabled()))),
+        Item::Profile => Some((mouse::Profile::ALL.len(), profile_index())),
         _ => None,
     }
 }
@@ -258,11 +583,6 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
-            }
-        }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
             }
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
@@ -276,6 +596,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Start(i) => {
             if super::extra::current(s, i) != to {
                 super::extra::set(s, i, to);
+                let o = &super::extra::STARTS[i];
+                super::picture::after_set(o.key, o.values[to].0);
             }
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
@@ -285,12 +607,225 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Folder(cache) => {
+            let choices = super::tools::folder_choices(cache);
+            if let Some((value, _)) = choices.get(to) {
+                super::tools::set_folder(s, cache, value);
+            }
+        }
+        Item::Mnk => set_mnk(s, to != 0),
+        Item::Profile => set_profile(s, to),
+        Item::Restart(_)
+        | Item::Export
+        | Item::Import
+        | Item::ResetAll
+        | Item::ExportSave
+        | Item::ImportSave
+        | Item::AutoDetect
+        | Item::ZipLogs
+        | Item::Close
+        | Item::SaveQuit
+        | Item::SaveNow
+        | Item::Bind(_)
+        | Item::ResetControls => {}
     }
+}
+
+/// MOUSE AND KEYBOARD set (live, kept in `controls.ini`).
+fn set_mnk(s: &mut State, on: bool) {
+    if on == mouse::live_enabled() {
+        return;
+    }
+    match mouse::set_live_enabled(on) {
+        Ok(path) => println!("settings       menu: mouse and keyboard -> {} ({})", if on { "on" } else { "off" }, path.display()),
+        Err(e) => s.menu.note = Some(darper_core::i18n::format("look.mnk.not_saved", &[&e])),
+    }
+}
+
+/// The mouse on the menu, as Darper's menu takes it: a click on a tab turns to it, on Q or E
+/// turns back or on, on a row picks it and steps its value (back on its `<`), on a button
+/// does what it does (twice for a restart), on an answer answers; the wheel moves the cursor.
+/// True if anything changed.
+pub(super) fn mouse(s: &mut State) -> bool {
+    let down = left_button_down();
+    let clicked = down && !s.menu.look.mouse_down;
+    s.menu.look.mouse_down = down;
+    let notches = mouse::take_menu_wheel();
+    if menu::rebinding(s).is_some() { return false; }
+    let mut changed = false;
+    if notches != 0 {
+        if s.menu.look.choosing.is_some() || s.menu.look.ask_reset {
+            // A value list or the question: the wheel steps through it.
+            let act = if notches > 0 { UP } else { DOWN };
+            for _ in 0..notches.unsigned_abs().min(8) {
+                act_on(s, act);
+            }
+        } else {
+            // The wheel scrolls the page, three rows a notch; the selection stays.
+            let (tab, top, total, shown) = settle_top(s);
+            let most = total.saturating_sub(shown) as i64;
+            let to = (top as i64 - i64::from(notches) * 3).clamp(0, most) as usize;
+            s.menu.look.top = Some((tab, to, true));
+        }
+        changed = true;
+    }
+    let point = cursor_on_output();
+    if hover(s, point) {
+        changed = true;
+    }
+    if clicked && let Some(hit) = point.and_then(dmenu::hit_at) {
+        click(s, hit);
+        changed = true;
+    }
+    settle_top(s);
+    changed
+}
+
+/// The place among the tab's rows of line `row` of the painted list: the lines before it that
+/// are rows.
+fn row_item(s: &State, row: usize) -> usize {
+    let v = view(s);
+    v.lines[..row.min(v.lines.len())].iter().filter(|l| !matches!(l, Line::Heading(_))).count()
+}
+
+/// The mouse moved to `point` (none: off the box): the row under it is picked, its value left
+/// as it is, and the tab under it lit, as Darper's menu does on hover. True if anything changed.
+fn hover(s: &mut State, point: Option<(u32, u32)>) -> bool {
+    let hit = point.and_then(dmenu::hit_at);
+    let tab = match hit {
+        Some(dmenu::Hit::Tab(tab)) => Some(tab),
+        _ => None,
+    };
+    let mut changed = s.menu.look.hover_tab != tab;
+    s.menu.look.hover_tab = tab;
+    if point == s.menu.look.last_cursor {
+        return changed;
+    }
+    s.menu.look.last_cursor = point;
+    if let Some(dmenu::Hit::Row { row, .. }) = hit
+        && s.menu.look.choosing.is_none()
+        && !s.menu.look.ask_reset
+    {
+        let item = row_item(s, row);
+        let tab = s.menu.look.tab;
+        if s.menu.look.row.len() <= tab {
+            s.menu.look.row.resize(tab + 1, 0);
+        }
+        if s.menu.look.row[tab] != item {
+            s.menu.look.row[tab] = item;
+            // A restart's "press again" stands only on the row that said it.
+            s.menu.note = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Works out the list's first row for the picked row and keeps it (one rule, `dmenu::list_top`,
+/// the painter's own: the list stays while the picked row is on it or a button is picked, and
+/// the wheel's page stays until a key moves the selection). Returns the tab, the first row,
+/// the rows in all and the rows shown.
+pub(super) fn settle_top(s: &mut State) -> (usize, usize, usize, usize) {
+    let v = view(s);
+    let tab = v.tab;
+    let listed: Vec<usize> = (0..v.lines.len()).filter(|&i| !matches!(v.lines[i], Line::Action(_))).collect();
+    let has_buttons = listed.len() < v.lines.len();
+    let shown = dmenu::rows_shown(has_buttons);
+    let total = listed.len();
+    let at = listed.iter().position(|&i| i == v.picked);
+    let kept = s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free));
+    let top = dmenu::list_top(kept, at, total, shown);
+    s.menu.look.top = Some((tab, top, kept.is_some_and(|(_, free)| free)));
+    (tab, top, total, shown)
+}
+
+/// What a click on `hit` does.
+fn click(s: &mut State, hit: dmenu::Hit) {
+    match hit {
+        dmenu::Hit::Answer(yes) => act_on(s, if yes { CONFIRM } else { BACK }),
+        dmenu::Hit::Tab(tab) => {
+            s.menu.look.tab = tab;
+            s.menu.look.choosing = None;
+            s.menu.note = None;
+        }
+        dmenu::Hit::Row { row, back } => {
+            let item = row_item(s, row);
+            let tab = s.menu.look.tab;
+            let action = tabs(s).get(tab).map(rows).and_then(|r| r.get(item).copied()).is_some_and(|i| is_action(&i));
+            if s.menu.look.row.len() <= tab {
+                s.menu.look.row.resize(tab + 1, 0);
+            }
+            // A restart's "press again" stands only on the row that said it.
+            if s.menu.look.row[tab] != item {
+                s.menu.note = None;
+            }
+            s.menu.look.row[tab] = item;
+            s.menu.look.choosing = None;
+            act_on(s, if action { CONFIRM } else if back { LEFT } else { RIGHT });
+        }
+    }
+}
+
+/// Whether the left mouse button is down with one of our windows in front.
+pub(super) fn rebind_mouse_down(s: &mut State) -> bool {
+    let down = left_button_down();
+    s.menu.look.mouse_down = down;
+    down
+}
+
+fn left_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: a plain key-state query.
+    our_window().is_some() && unsafe { GetAsyncKeyState(0x01) } < 0
+}
+
+/// One of our windows in front, if one is.
+fn our_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain window queries.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(hwnd, &mut process);
+        (process == std::process::id()).then_some(hwnd)
+    }
+}
+
+/// The mouse's place in pixels of the output the menu was painted for, scaled from the
+/// window's client area (as Darper's `client_to_backbuffer`); none outside it.
+fn cursor_on_output() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+    let hwnd = our_window()?;
+    let output = dmenu::painted_output()?;
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: plain cursor and window queries into locals.
+    let ok = unsafe { GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rect) != 0 };
+    ok.then_some(())?;
+    client_to_output((pt.x, pt.y), (rect.right - rect.left, rect.bottom - rect.top), output)
+}
+
+/// `(cx, cy)` in a client area of `client` scaled to an output of `(width, height)`.
+fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height): (u32, u32)) -> Option<(u32, u32)> {
+    if cw <= 0 || ch <= 0 || width == 0 || height == 0 || cx < 0 || cy < 0 || cx >= cw || cy >= ch {
+        return None;
+    }
+    let x = (cx as u64 * u64::from(width) / cw as u64) as u32;
+    let y = (cy as u64 * u64::from(height) / ch as u64) as u32;
+    Some((x.min(width - 1), y.min(height - 1)))
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    // A key (or a click) moves the selection: the list follows it again.
+    if let Some((.., free)) = s.menu.look.top.as_mut() {
+        *free = false;
+    }
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -298,8 +833,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
-    let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
-    s.menu.note = None;
+    // A restart row pressed once: its "press again" note stands.
+    let armed = match list.get(at) {
+        Some(Item::Restart(key)) => s.menu.note.as_deref() == Some(t(&format!("{key}.again"))),
+        Some(Item::ResetControls) => s.menu.note.as_deref() == Some(t("look.reset_controls.again")),
+        _ => false,
+    };
+    s.menu.note = super::tools::take_zip_note().map(str::to_owned);
+    // IMPORT SAVE's or AUTO-DETECT's list, in place of the rows.
+    if super::tools::list_open() {
+        super::tools::list_act(s, act);
+        return;
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -362,18 +907,51 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     s.menu.note = Some(super::share::start_import(s));
                 }
             }
-            Some(Item::Restart) => {
+            Some(&Item::Restart(key)) => {
                 if act & CONFIRM != 0 {
                     if !armed {
-                        s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
-                        s.menu.note = Some(t("look.restart.failed").to_owned());
+                        s.menu.note = Some(t(&format!("{key}.again")).to_owned());
+                    } else {
+                        let done = match key {
+                            "look.preload" => super::extra::restart_to_preload(),
+                            "look.clear_shaders" => super::extra::restart_to_clear_shaders(),
+                            "look.save_restart" => {
+                                super::tools::save_now(s);
+                                super::extra::restart()
+                            }
+                            _ => super::extra::restart(),
+                        };
+                        if !done {
+                            s.menu.note = Some(t(&format!("{key}.failed")).to_owned());
+                        }
                     }
                 }
             }
-            Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
+            Some(&Item::Folder(cache)) => {
+                if super::tools::folder_fixed(cache) {
+                    s.menu.note = Some(darper_core::i18n::format(
+                        "look.folder.fixed",
+                        &[&if cache { "DARPER_CACHE_DIR" } else { "DARPER_HOME" }],
+                    ));
+                } else {
+                    let choices = super::tools::folder_choices(cache);
+                    let (n, now) = (choices.len(), super::tools::folder_at(cache, &choices));
+                    let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                    super::tools::set_folder(s, cache, &choices[to].0);
+                }
+            }
+            Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::AutoDetect | Item::ZipLogs | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+                if act & CONFIRM != 0 {
+                    match item {
+                        Item::ResetAll => super::tools::reset_all(s),
+                        Item::ExportSave => super::tools::export_save(s),
+                        Item::ImportSave => super::tools::open_import(s),
+                        Item::AutoDetect => super::tools::run_auto(s),
+                        Item::ZipLogs => super::tools::zip_logs(s),
+                        Item::Close => menu::close(s),
+                        Item::SaveQuit => super::tools::save_and_quit(s),
+                        _ => super::tools::save_now(s),
+                    }
                 }
             }
             Some(Item::Text) => {
@@ -405,14 +983,32 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     super::extra::restore_performance_preset(s);
                 }
             }
+            Some(&Item::Start(i)) if super::picture::is_preset(i) => {
+                if act & RESET != 0 {
+                    super::picture::reset_preset(s);
+                } else if act & CONFIRM != 0 {
+                    let at = super::picture::current(s, i);
+                    super::picture::apply_preset(s, i, at);
+                } else {
+                    super::picture::step_preset(s, i, back);
+                }
+            }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
+            }
+            // Darper's rows this build has no feature for yet: shown, not changed.
+            Some(&Item::Start(i)) if waiting(s, i).is_some() => {
+                s.menu.note = waiting(s, i).map(|n| t(n).to_owned());
             }
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let default = if super::extra::STARTS[i].key == "vehicle_auto_center"
+                    && mouse::profile() == mouse::Profile::Darper { 2 } else { 0 };
+                let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
+                let o = &super::extra::STARTS[i];
+                super::picture::after_set(o.key, o.values[to].0);
             }
             Some(Item::See) => {
                 let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
@@ -437,6 +1033,39 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let to = if act & RESET != 0 { 0 } else { 1 - now };
                 if to != now {
                     menu::set_keyboard_driving(s, to != 0);
+                }
+            }
+            Some(Item::Mnk) => match mnk_fixed() {
+                Some(var) => s.menu.note = Some(darper_core::i18n::format("look.start.fixed_by", &[&var])),
+                // Off by default: the mouse is not captured unless it is on.
+                None => set_mnk(s, act & RESET == 0 && !mouse::live_enabled()),
+            },
+            Some(Item::Profile) => {
+                let n = mouse::Profile::ALL.len();
+                let now = profile_index();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                set_profile(s, to);
+            }
+            Some(Item::ResetControls) => {
+                if act & CONFIRM != 0 {
+                    if !armed {
+                        s.menu.note = Some(t("look.reset_controls.again").to_owned());
+                    } else {
+                        s.menu.note = Some(match mouse::reset_defaults() {
+                            Ok(_) => t("look.reset_controls.done").to_owned(),
+                            Err(e) => darper_core::i18n::format("look.mnk.not_saved", &[&e]),
+                        });
+                    }
+                }
+            }
+            Some(&Item::Bind(i)) => {
+                if act & CONFIRM != 0 {
+                    if mouse::live_enabled() {
+                        menu::start_rebind(s, i);
+                        s.menu.note = Some(t("look.bind.listening").to_owned());
+                    } else {
+                        s.menu.note = Some(t("look.bind.needs_mnk").to_owned());
+                    }
                 }
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
@@ -469,6 +1098,8 @@ enum Control {
 #[derive(Clone)]
 enum Line {
     Heading(String),
+    /// An action, as a button under the list: its name.
+    Action(String),
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
@@ -491,6 +1122,10 @@ struct View {
     foot_note: Option<String>,
     pad: bool,
     ask_reset: bool,
+    /// The tab under the mouse (lit).
+    hover_tab: Option<usize>,
+    /// The list's first row (`dmenu::MenuView::top`).
+    top: Option<(usize, bool)>,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
@@ -500,7 +1135,6 @@ struct View {
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
-    options: String,
     buttons: [(String, char); 5],
     reset_title: String,
     reset_text: String,
@@ -512,7 +1146,7 @@ fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
-/// The sizes of the new look's text: kept value, message key, scale (as Darner's).
+/// The sizes of the new look's text: kept value, message key, scale (as Darper's).
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
 
@@ -548,28 +1182,22 @@ fn view(s: &State) -> View {
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
     for section in &tabs[tab].sections {
-        lines.push(Line::Heading(upper(t(section.title), chinese)));
+        let buttons = section.title == ACTIONS;
+        if !buttons {
+            lines.push(Line::Heading(upper(t(section.title), chinese)));
+        }
         for item in &section.items {
             if n == at {
                 picked = lines.len();
             }
             n += 1;
-            lines.push(match *item {
-                Item::Style => Line::Row {
-                    label: t("look.menu_style.label").to_owned(),
-                    value: style_words[usize::from(menu::classic(s))].clone(),
-                    values: style_words.to_vec(),
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
+            let line = match *item {
                 Item::Export => Line::Row {
                     label: t("look.share.export.label").to_owned(),
                     value: t("look.share.export.value").to_owned(),
@@ -586,14 +1214,40 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
-                Item::Restart => Line::Row {
-                    label: t("look.restart.label").to_owned(),
-                    value: t("look.restart.value").to_owned(),
-                    values: vec![t("look.restart.value").to_owned()],
+                Item::Restart(key) => Line::Row {
+                    label: t(&format!("{key}.label")).to_owned(),
+                    value: t(&format!("{key}.value")).to_owned(),
+                    values: vec![t(&format!("{key}.value")).to_owned()],
                     control: Control::Choice,
                     dim: false,
                     pending: false,
                 },
+                Item::Folder(cache) => {
+                    let choices = super::tools::folder_choices(cache);
+                    let fixed = super::tools::folder_fixed(cache);
+                    let pending = !fixed && super::tools::folder_pending(cache);
+                    pending_any |= pending;
+                    let value = if fixed { super::tools::folder_in_use(cache) } else { choices[super::tools::folder_at(cache, &choices)].1.clone() };
+                    Line::Row {
+                        label: t(if cache { "look.cache_folder.label" } else { "look.home_folder.label" }).to_owned(),
+                        values: if fixed { vec![value.clone()] } else { choices.into_iter().map(|c| c.1).collect() },
+                        value,
+                        control: Control::Choice,
+                        dim: fixed,
+                        pending,
+                    }
+                }
+                item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::AutoDetect | Item::ZipLogs | Item::Close | Item::SaveQuit | Item::SaveNow) => {
+                    let key = tools_action(item).unwrap_or_default();
+                    Line::Row {
+                        label: t(&format!("{key}.label")).to_owned(),
+                        value: t(&format!("{key}.value")).to_owned(),
+                        values: vec![t(&format!("{key}.value")).to_owned()],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -605,6 +1259,48 @@ fn view(s: &State) -> View {
                         control: Control::Switch(on),
                         dim: false,
                         pending,
+                    }
+                }
+                Item::Mnk => {
+                    let on = mouse::live_enabled();
+                    Line::Row {
+                        label: t("look.mnk.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: mnk_fixed().is_some(),
+                        pending: false,
+                    }
+                }
+                Item::Profile => {
+                    let values: Vec<String> = mouse::Profile::ALL.iter().map(|&p| profile_name(p).to_owned()).collect();
+                    Line::Row {
+                        label: t("look.profile.label").to_owned(),
+                        value: values[profile_index()].clone(),
+                        values,
+                        control: Control::Choice,
+                        dim: !mouse::live_enabled(),
+                        pending: false,
+                    }
+                }
+                Item::ResetControls => Line::Row {
+                    label: t("look.reset_controls.label").to_owned(),
+                    value: t("look.reset_controls.value").to_owned(),
+                    values: vec![t("look.reset_controls.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Bind(i) => {
+                    let value = if menu::rebinding(s) == Some(i) { t("look.bind.press").to_owned() } else { binding_shown(i) };
+                    Line::Row {
+                        label: t(&format!("look.bind.{}", mouse::CONTROLS[i].key)).to_owned(),
+                        values: vec![value.clone()],
+                        value,
+                        control: Control::Choice,
+                        // Darper's: the keys play only with mouse and keyboard on.
+                        dim: !mouse::live_enabled(),
+                        pending: false,
                     }
                 }
                 Item::Text => Line::Row {
@@ -631,16 +1327,16 @@ fn view(s: &State) -> View {
                 }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
-                    let at = super::extra::current(s, i);
+                    let at = super::picture::current(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
+                    let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
+                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed,
+                        dim: fixed || waiting(s, i).is_some(),
                         pending: false,
                     }
                 }
@@ -695,16 +1391,14 @@ fn view(s: &State) -> View {
                         }
                     }
                 }
+            };
+            lines.push(match line {
+                Line::Row { label, .. } if buttons => Line::Action(if chinese { label } else { label.to_uppercase() }),
+                line => line,
             });
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
-        Some(Item::Style) => (
-            t("look.menu_style.label").to_owned(),
-            t("look.menu_style.about").to_owned(),
-            vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
-            Vec::new(),
-        ),
         Some(Item::Export) => (
             t("look.share.export.label").to_owned(),
             darper_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
@@ -717,12 +1411,32 @@ fn view(s: &State) -> View {
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
         ),
-        Some(Item::Restart) => (
-            t("look.restart.label").to_owned(),
-            t("look.restart.about").to_owned(),
+        Some(Item::Restart(key)) => (
+            t(&format!("{key}.label")).to_owned(),
+            t(&format!("{key}.about")).to_owned(),
             Vec::new(),
             Vec::new(),
         ),
+        Some(&Item::Folder(cache)) => {
+            let key = if cache { "look.cache_folder" } else { "look.home_folder" };
+            let choices = super::tools::folder_choices(cache);
+            let at = super::tools::folder_at(cache, &choices);
+            let mut notes = vec![t("look.console.next").to_owned()];
+            if super::tools::folder_fixed(cache) {
+                notes.push(darper_core::i18n::format("look.folder.fixed", &[&if cache { "DARPER_CACHE_DIR" } else { "DARPER_HOME" }]));
+            }
+            notes.push(format!("	{}", darper_core::i18n::format("look.folder.in_use", &[&super::tools::folder_in_use(cache)])));
+            (
+                t(&format!("{key}.label")).to_owned(),
+                t(&format!("{key}.about")).to_owned(),
+                choices.into_iter().enumerate().map(|(j, c)| (c.1, j == at)).collect(),
+                notes,
+            )
+        }
+        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::AutoDetect | Item::ZipLogs | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+            let key = tools_action(item).unwrap_or_default();
+            (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
+        }
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
@@ -732,6 +1446,43 @@ fn view(s: &State) -> View {
             ],
             Vec::new(),
         ),
+        Some(Item::Mnk) => {
+            let on = mouse::live_enabled();
+            let mut notes = vec![t("look.mnk.now").to_owned()];
+            if let Some(var) = mnk_fixed() {
+                notes.push(darper_core::i18n::format("look.start.fixed_by", &[&var]));
+            }
+            (
+                t("look.mnk.label").to_owned(),
+                t("look.mnk.about").to_owned(),
+                vec![(t("menu.choice.off").to_owned(), !on), (t("menu.choice.on").to_owned(), on)],
+                notes,
+            )
+        }
+        Some(Item::Profile) => (
+            t("look.profile.label").to_owned(),
+            t("look.profile.about").to_owned(),
+            mouse::Profile::ALL.iter().map(|&p| (profile_name(p).to_owned(), p == mouse::profile())).collect(),
+            vec![t("look.bind.saved").to_owned()],
+        ),
+        Some(Item::ResetControls) => (
+            t("look.reset_controls.label").to_owned(),
+            t("look.reset_controls.about").to_owned(),
+            Vec::new(),
+            vec![t("look.bind.saved").to_owned()],
+        ),
+        Some(&Item::Bind(i)) => {
+            let mut notes = vec![t("look.bind.saved").to_owned()];
+            if !mouse::live_enabled() {
+                notes.push(t("look.bind.needs_mnk").to_owned());
+            }
+            (
+                t(&format!("look.bind.{}", mouse::CONTROLS[i].key)).to_owned(),
+                t("look.bind.about").to_owned(),
+                vec![(binding_shown(i), true)],
+                notes,
+            )
+        }
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
@@ -756,15 +1507,22 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
-            let mut notes = if matches!(
+            let at = super::picture::current(s, i);
+            let mut notes = if super::picture::live(o.key) || matches!(
                 o.key,
                 "display_mode"
                     | "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
+                    | "fps_line"
+                    | "what_limits_fps"
+                    | "map_key_speed"
+                    | "sensitivity" | "invert_y" | "vehicle_auto_center" | "wheel_invert" | "lmb_melee"
             ) || o.key.starts_with("panel_")
+                || o.key.starts_with("stats_")
+                || super::lighting::live(o.key)
+                || super::lighting::locked(o.key)
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()
@@ -774,10 +1532,23 @@ fn view(s: &State) -> View {
             if super::extra::fixed(i) {
                 notes.push(darper_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
+            if o.key == "controls" {
+                // Darper's fourth value, which the row's text came before.
+                notes.push(t("look.controls.dualsense_about").to_owned());
+            }
+            if o.key == "native_mouse" && !mouse::live_enabled() {
+                notes.push(t("look.native_mouse.needs_mnk").to_owned());
+            }
+            if o.key == "mouse_capture" && !mouse::live_enabled() {
+                notes.push(t("look.mouse_capture.needs_mnk").to_owned());
+            }
+            if let Some(note) = waiting(s, i) {
+                notes = vec![t(note).to_owned()];
+            }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| (super::picture::value_name(o.key, v.0, v.1), j == at)).collect(),
                 notes,
             )
         }
@@ -851,7 +1622,8 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
+    // An untested option of the title's: its effect here is not known.
+    if matches!(list.get(at), Some(&Item::Opt(o)) if s.opts[o].def.page == Page::Untested) {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
     let foot_note = match &s.menu.note {
@@ -859,7 +1631,9 @@ fn view(s: &State) -> View {
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
-    View {
+    let mut view = View {
+        hover_tab: s.menu.look.hover_tab,
+        top: s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free)),
         chinese,
         title: t("look.title").to_owned(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
@@ -877,7 +1651,6 @@ fn view(s: &State) -> View {
         see: menu::see(s),
         text: text_size(s).2,
         words: Words {
-            options: t("look.options").to_owned(),
             buttons: [
                 (upper(t("look.foot.reset_all"), chinese), 'Y'),
                 (upper(t("look.foot.reset_default"), chinese), 'X'),
@@ -890,7 +1663,27 @@ fn view(s: &State) -> View {
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
         },
+    };
+    // IMPORT SAVE's or AUTO-DETECT's list in place of the tab's rows (Darper's lists).
+    if let Some(list) = super::tools::list_view(s) {
+        view.lines = std::iter::once(Line::Heading(upper(&list.title, chinese)))
+            .chain(list.rows.into_iter().map(|(label, value)| Line::Row {
+                label,
+                values: vec![value.clone()],
+                value,
+                control: Control::Choice,
+                dim: false,
+                pending: false,
+            }))
+            .collect();
+        view.picked = list.picked + 1;
+        view.help_title = upper(&list.about_title, chinese);
+        view.help_text = list.about;
+        view.options = Vec::new();
+        view.notes = Vec::new();
+        view.choosing = None;
     }
+    view
 }
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
@@ -962,13 +1755,18 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
+/// The size [`show`] first paints the menu at, to learn whether it can be painted.
+const PROBE: (u32, u32) = (1280, 720);
+
 pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    // A first painting here tells whether GDI paints at all: at 1280x720, the
+    // smallest picture Darper's box is laid out for (below 200 lines it is not
+    // painted, so a smaller try would always fall back to the classic panel).
+    if paint(&v, PROBE.0, PROBE.1).is_none() {
         return false;
     }
     darper_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
@@ -977,768 +1775,122 @@ pub(super) fn show(s: &State) -> bool {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+/// The keys a foot word stands for: on the keyboard, and on a pad (the words' order:
+/// reset all, reset to default, switch tab, select, back).
+const KEYBOARD_KEYS: [&str; 5] = ["F", "SPACE", "Q/E", "ENTER", "ESC"];
+const PAD_KEYS: [&str; 5] = ["Y", "X", "LB/RB", "A", "B"];
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
-const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
-
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
-const CHINESE_FACE: &str = "Microsoft YaHei UI";
-
-#[repr(C)]
-struct BitmapInfoHeader {
-    size: u32,
-    width: i32,
-    height: i32,
-    planes: u16,
-    bit_count: u16,
-    compression: u32,
-    size_image: u32,
-    x_pels_per_meter: i32,
-    y_pels_per_meter: i32,
-    clr_used: u32,
-    clr_important: u32,
-}
-
-#[repr(C)]
-struct BitmapInfo {
-    header: BitmapInfoHeader,
-    colors: [u32; 1],
-}
-
-#[repr(C)]
-struct GdiSize {
-    cx: i32,
-    cy: i32,
-}
-
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
-    fn DeleteDC(hdc: *mut c_void) -> i32;
-    fn CreateDIBSection(
-        hdc: *mut c_void,
-        info: *const BitmapInfo,
-        usage: u32,
-        bits: *mut *mut c_void,
-        section: *mut c_void,
-        offset: u32,
-    ) -> *mut c_void;
-    fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
-    fn DeleteObject(object: *mut c_void) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    fn CreateFontW(
-        height: i32,
-        width: i32,
-        escapement: i32,
-        orientation: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strikeout: u32,
-        charset: u32,
-        out_precision: u32,
-        clip_precision: u32,
-        quality: u32,
-        pitch_and_family: u32,
-        face: *const u16,
-    ) -> *mut c_void;
-    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-    fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
-    fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
-    fn GdiFlush() -> i32;
-}
-
-const TRANSPARENT: i32 = 1;
-const ANTIALIASED_QUALITY: u32 = 4;
-const DEFAULT_CHARSET: u32 = 1;
-
-type Font = (&'static str, u32, i32);
-
-/// A DIB section to paint on: shapes into its pixels, text with GDI as it
-/// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
-/// [`Canvas::finish`] makes solid).
-struct Canvas {
-    dc: *mut c_void,
-    bitmap: *mut c_void,
-    old: *mut c_void,
-    bits: *mut u8,
-    w: i32,
-    h: i32,
-    fonts: HashMap<Font, *mut c_void>,
-    chinese: bool,
-}
-
-impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
-        let info = BitmapInfo {
-            header: BitmapInfoHeader {
-                size: size_of::<BitmapInfoHeader>() as u32,
-                width: w as i32,
-                height: -(h as i32),
-                planes: 1,
-                bit_count: 32,
-                compression: 0,
-                size_image: 0,
-                x_pels_per_meter: 0,
-                y_pels_per_meter: 0,
-                clr_used: 0,
-                clr_important: 0,
-            },
-            colors: [0],
-        };
-        // SAFETY: a DC and a DIB section of our own, released in `drop`.
-        unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            if dc.is_null() {
-                return None;
-            }
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
-            if bitmap.is_null() || bits.is_null() {
-                DeleteDC(dc);
-                return None;
-            }
-            let old = SelectObject(dc, bitmap);
-            SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
-        }
-    }
-
-    fn px(&mut self) -> &mut [u8] {
-        // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives; GDI's
-        // drawing so far is finished first.
-        unsafe {
-            GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize)
-        }
-    }
-
-    fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
-        let face = if self.chinese { CHINESE_FACE } else { face };
-        *self.fonts.entry((face, px, weight)).or_insert_with(|| {
-            let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
-            // SAFETY: a font of our own, deleted in `drop`.
-            unsafe { CreateFontW(-(px as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, name.as_ptr()) }
-        })
-    }
-
-    fn width(&mut self, text: &str, font: Font) -> f32 {
-        let f = self.font(font);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let mut size = GdiSize { cx: 0, cy: 0 };
-        // SAFETY: our DC and font; the text and size are ours.
-        unsafe {
-            SelectObject(self.dc, f);
-            GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut size);
-        }
-        size.cx as f32
-    }
-
-    /// Text at `x` with its middle at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
-        let f = self.font(font);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
-        // SAFETY: our DC and font; the text is ours.
-        unsafe {
-            SelectObject(self.dc, f);
-            SetTextColor(self.dc, u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
-            TextOutW(self.dc, x.round() as i32, top.round() as i32, wide.as_ptr(), wide.len() as i32);
-        }
-    }
-
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
-        let w = self.width(text, font);
-        self.text(right - w, mid, text, font, rgb);
-    }
-
-    /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
-        if self.width(text, font) <= room {
-            return text.to_owned();
-        }
-        let chars: Vec<char> = text.chars().collect();
-        for n in (0..chars.len()).rev() {
-            let cut = chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
-            if self.width(&cut, font) <= room {
-                return cut;
-            }
-        }
-        String::new()
-    }
-
-    /// `text` broken into lines no wider than `room`.
-    fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        let cjk = text.chars().any(|c| darper_core::i18n::char_width(c) > 1);
-        let pieces: Vec<String> =
-            if cjk { text.chars().map(String::from).collect() } else { text.split_whitespace().map(|w| format!("{w} ")).collect() };
-        for p in pieces {
-            let next = format!("{line}{p}");
-            if !line.is_empty() && self.width(next.trim_end(), font) > room {
-                lines.push(line.trim_end().to_owned());
-                line = p;
-            } else {
-                line = next;
-            }
-        }
-        if !line.trim().is_empty() {
-            lines.push(line.trim_end().to_owned());
-        }
-        lines
-    }
-
-    /// `rgb` over pixel `(x, y)` by `a`; `solid`: the pixel becomes as solid as that much of it.
-    fn put(px: &mut [u8], w: i32, h: i32, x: i32, y: i32, (r, g, b): Rgb, a: f32, solid: bool) {
-        if x < 0 || y < 0 || x >= w || y >= h || a <= 0.0 {
-            return;
-        }
-        let a = a.min(1.0);
-        let i = (y * w + x) as usize * 4;
-        let p = &mut px[i..i + 4];
-        p[0] = mix(p[0], b, a);
-        p[1] = mix(p[1], g, a);
-        p[2] = mix(p[2], r, a);
-        if solid {
-            let old = if p[3] == 0 { 255.0 } else { f32::from(p[3]) };
-            p[3] = (old + (255.0 - old) * a).round().clamp(1.0, 255.0) as u8;
-        }
-    }
-
-    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
-        let (w, h) = (self.w, self.h);
-        let px = self.px();
-        for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
-            let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-            for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
-                let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
-                Self::put(px, w, h, x, y, rgb, a * cx * cy, solid);
-            }
-        }
-    }
-
-    fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
-        let (w, h) = (self.w, self.h);
-        let px = self.px();
-        let span = (x1 - x0).max(1.0);
-        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
-            let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
-            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
-            let c = mix_rgb(left, right, t);
-            for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
-                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-                Self::put(px, w, h, x, y, c, cx * cy, true);
-            }
-        }
-    }
-
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
-        self.rect(x0, y0, x1, y0 + t, rgb, a, true);
-        self.rect(x0, y1 - t, x1, y1, rgb, a, true);
-        self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
-        self.rect(x1 - t, y0 + t, x1, y1 - t, rgb, a, true);
-    }
-
-    /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
-    fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
-        let (w, h) = (self.w, self.h);
-        let px = self.px();
-        for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(h) {
-            for x in (x0.floor() as i32 - 1).max(0)..(x1.ceil() as i32 + 1).min(w) {
-                let cover = (0.5 - d(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
-                if cover > 0.0 {
-                    Self::put(px, w, h, x, y, rgb, a * cover, solid);
-                }
-            }
-        }
-    }
-
-    fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
-        let r = h / 2.0;
-        let (ax, bx, cy) = (x + r, x + w - r, y + r);
-        self.shape((x, y, x + w, y + h), rgb, 1.0, true, |px, py| {
-            let qx = px.clamp(ax, bx);
-            ((px - qx).powi(2) + (py - cy).powi(2)).sqrt() - r
-        });
-    }
-
-    fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
-        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
-    }
-
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
-        self.shape((cx - r - t, cy - r - t, cx + r + t, cy + r + t), rgb, 1.0, true, |px, py| {
-            (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0
-        });
-    }
-
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
-        let (dx, dy) = (bx - ax, by - ay);
-        let len2 = (dx * dx + dy * dy).max(1e-6);
-        let r = t / 2.0;
-        let b = (ax.min(bx) - r, ay.min(by) - r, ax.max(bx) + r, ay.max(by) + r);
-        self.shape(b, rgb, 1.0, true, |px, py| {
-            let s = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
-            ((px - ax - s * dx).powi(2) + (py - ay - s * dy).powi(2)).sqrt() - r
-        });
-    }
-
-    /// A chevron pointing left or right, its middle at `(x, y)`, `h` high.
-    fn chevron(&mut self, x: f32, y: f32, h: f32, right: bool, rgb: Rgb) {
-        let w = h * 0.45 * if right { 1.0 } else { -1.0 };
-        let t = (h * 0.13).max(1.4);
-        self.line((x - w / 2.0, y - h / 2.0), (x + w / 2.0, y), t, rgb);
-        self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
-    }
-
-    /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
-    fn finish(mut self) -> Vec<[u8; 4]> {
-        self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        // SAFETY: objects created by `new` and `font`, deselected before deletion.
-        unsafe {
-            SelectObject(self.dc, self.old);
-            for &f in self.fonts.values() {
-                DeleteObject(f);
-            }
-            DeleteObject(self.bitmap);
-            DeleteDC(self.dc);
-        }
-    }
-}
-
-fn mix(a: u8, b: u8, t: f32) -> u8 {
-    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
-}
-
-fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
-}
-
-/// The reference's measures scaled into the picture: `k` reference pixels to one, and the
-/// 16:9 area's corner.
-#[derive(Clone, Copy)]
-struct Geo {
-    k: f32,
-    ox: f32,
-    oy: f32,
-    /// The text's own scale ([`TEXTS`]).
-    text: f32,
-}
-
-impl Geo {
-    fn x(&self, v: f32) -> f32 {
-        self.ox + v * self.k
-    }
-    fn y(&self, v: f32) -> f32 {
-        self.oy + v * self.k
-    }
-    fn s(&self, v: f32) -> f32 {
-        v * self.k
-    }
-    fn px(&self, v: f32) -> u32 {
-        (v * self.k * self.text).round().max(8.0) as u32
-    }
-}
-
-/// A row's control at the right of the list, its middle at `mid`.
-#[allow(clippy::too_many_arguments)]
-fn draw_control(
-    c: &mut Canvas,
-    geo: Geo,
-    control: Control,
-    value: &str,
-    values: &[String],
-    mid: f32,
-    arrow_right: f32,
-    picked: bool,
-    dim: bool,
-    font: Font,
-    label_end: f32,
-    yes_no: (&str, &str),
-) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
-    let chevron_h = geo.s(17.0);
-    match control {
-        Control::Switch(on) => {
-            // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
-            c.capsule(x, mid - ht / 2.0, wd, ht, track);
-            let r = ht / 2.0 - geo.s(3.0);
-            let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
-            c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
-        }
-        Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
-            let left = geo.x(arrow_right - 36.0);
-            let right = geo.x(arrow_right);
-            let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
-            if let (Some(i), true) = (at, values.len() > 1) {
-                let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, ink);
-                end -= c.width(&count, font) + geo.s(26.0);
-            }
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
-            let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
-            if values.len() > 1 {
-                c.chevron(left, mid, chevron_h, false, ink);
-                c.chevron(right, mid, chevron_h, true, ink);
-            }
-        }
-    }
-}
-
-/// A button's word and its key at the foot, ending at `right`. Where it begins.
-#[allow(clippy::too_many_arguments)]
-fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
-    let r = geo.s(17.0) * geo.text;
-    let gap = geo.s(14.0) * geo.text;
-    let key_font = (HEAD_FACE, geo.px(19.0), 400);
-    let boxed = |c: &mut Canvas, k: &str| {
-        let kw = c.width(k, key_font);
-        let key_w = kw + geo.s(22.0);
-        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
-        c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
-        key_w
-    };
-    let key_w = if key == 'T' {
-        boxed(c, if pad { "LB / RB" } else { "Q / E" })
-    } else if pad {
-        let cx = right - r;
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
-        let k = key.to_string();
-        let kf = (HEAD_FACE, geo.px(22.0), 400);
-        let kw = c.width(&k, kf);
-        c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
-        2.0 * r
-    } else {
-        boxed(
-            c,
-            match key {
-                'A' => "ENTER",
-                'X' => "SPACE",
-                'Y' => "F",
-                _ => "ESC",
-            },
-        )
-    };
-    let font = (HEAD_FACE, px, 400);
-    let ww = c.width(word, font);
-    let x = right - key_w - gap - ww;
-    c.text(x, mid, word, font, WHITE);
-    x
-}
-
-/// The picture of `v` for an output `w` x `h`.
-fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    if w < 64 || h < 36 {
-        return None;
-    }
-    let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
-    {
-        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
-        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
-        let px = c.px();
-        for y in 0..h as usize {
-            let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
-            for x in 0..w as usize {
-                let col = mix_rgb(l, r, x as f32 / fw);
-                let i = (y * w as usize + x) * 4;
-                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
-            }
-        }
-    }
-    let line_t = geo.s(1.5).max(1.0);
-    let tab_font = (TITLE_FACE, geo.px(27.0), 400);
-    let heading_font = (HEAD_FACE, geo.px(35.0), 400);
-    let label_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
-
-    // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
-    // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
-    // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
-    // is in sight. The keys that turn the tabs at both ends.
-    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
-    let tmid = (ty0 + ty1) / 2.0;
-    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
-    let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
-    let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
-    let mut starts = Vec::with_capacity(widths.len());
-    let mut x = 0.0;
-    for wd in &widths {
-        starts.push(x);
-        x += wd + gap;
-    }
-    let row_len = x - gap;
-    let room = room1 - room0;
-    let shown_end = starts[v.tab] + widths[v.tab] + if v.tab + 1 < widths.len() { fade } else { 0.0 };
-    let shift = (shown_end - room).max(0.0).min((row_len - room).max(0.0));
-    // The strip's ground before the tabs: what hidden parts and the fade go back to.
-    let (sx0, sx1) = (0u32, ((room1 + slant * 2.0 + geo.s(400.0)) as u32).min(w));
-    let (sy0, sy1) = ((ty0.floor() as u32).saturating_sub(1), (ty1.ceil() as u32 + 1).min(h));
-    let ground: Vec<[u8; 4]> = {
-        let bits = c.px();
-        (sy0..sy1)
-            .flat_map(|y| (sx0..sx1).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let i = ((y * w + x) * 4) as usize;
-                [bits[i], bits[i + 1], bits[i + 2], bits[i + 3]]
-            })
-            .collect()
-    };
-    for (i, name) in v.tabs.iter().enumerate() {
-        let x0 = room0 + starts[i] - shift;
-        let x1 = x0 + widths[i];
-        if x1 <= room0 - slant || x0 >= room1 + slant {
-            continue;
-        }
-        let active = i == v.tab;
-        let (hh, s) = (ty1 - ty0, slant);
-        // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
-            let off = s * ((py - ty0) / hh - 0.5);
-            (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
-        });
-        let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
-    }
-    // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
-    let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
-    {
-        let out = c.px();
-        for y in sy0..sy1 {
-            for x in sx0..sx1 {
-                let fx = x as f32 + 0.5;
-                let back = if fx < room0 || fx > room1 {
-                    1.0
-                } else if hidden_r && fx > room1 - fade {
-                    (fx - (room1 - fade)) / fade
-                } else if hidden_l && fx < room0 + fade {
-                    ((room0 + fade) - fx) / fade
-                } else {
-                    0.0
-                };
-                if back > 0.0 {
-                    let g = ground[((y - sy0) * (sx1 - sx0) + (x - sx0)) as usize];
-                    let (i, k) = (((y * w + x) * 4) as usize, back.min(1.0));
-                    for b in 0..3 {
-                        out[i + b] = (f32::from(out[i + b]) * (1.0 - k) + f32::from(g[b]) * k).round() as u8;
-                    }
-                    // GDI's letters leave the alpha at 0: the ground's is kept.
-                    out[i + 3] = g[3].max(out[i + 3]);
-                }
-            }
-        }
-    }
-    let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
-        let kf = (HEAD_FACE, geo.px(19.0), 700);
-        let kw = c.width(kname, kf);
-        let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
-        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
-        c.text(kx - kw / 2.0, tmid, kname, kf, INK);
-    }
-
-    // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
-    let (top, bottom): (f32, f32) = (171.0, 850.0);
-    let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
-    let mut y = top;
-    for (i, l) in v.lines.iter().enumerate() {
-        if matches!(l, Line::Heading(_)) && i > 0 {
-            y += 30.0;
-        }
-        ys.push((y, y + 68.0));
-        y += 68.0;
-    }
-    let content_end = y;
-    let mut scroll: f32 = 0.0;
-    if let Some(&(_, end)) = ys.get(v.picked) {
-        let at = v.picked;
-        let first = if at > 0 && matches!(v.lines[at - 1], Line::Heading(_)) { at - 1 } else { at };
-        if end > bottom {
-            scroll = end - bottom;
-        }
-        if ys[first].0 - scroll < top {
-            scroll = ys[first].0 - top;
-        }
-    }
-    scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
-    let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
-    let mut counter = (0, 0);
-    for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
-        if matches!(l, Line::Row { .. }) {
-            counter.1 += 1;
-            if i == v.picked {
-                counter.0 = counter.1;
-            }
-        }
-        let (y0, y1) = (y0 - scroll, y1 - scroll);
-        if y0 < top - 0.5 || y1 > bottom + 0.5 {
-            continue;
-        }
-        // A heading is not left at the foot without its first row.
-        if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
-            continue;
-        }
-        let mid = geo.y((y0 + y1) / 2.0);
-        match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+/// The menu as Darper draws it (`darper_gpu::overlay::dmenu`): the look's view in its terms.
+fn darper_view(v: &View) -> dmenu::MenuView {
+    let off_words = [t("menu.choice.off"), t("menu.value.default"), t("menu.value.title")];
+    let rows = v
+        .lines
+        .iter()
+        .map(|line| match line {
+            Line::Heading(name) => dmenu::MenuRow::Heading(name.clone()),
+            Line::Action(name) => dmenu::MenuRow::Action(name.clone()),
             Line::Row { label, value, values, control, dim, pending } => {
-                let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
-                if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
-                } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
-                }
-                if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
-                }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                let toggle = match control {
+                    Control::Switch(on) => Some(*on),
+                    Control::Choice => None,
+                };
+                let tone = match toggle {
+                    Some(true) => dmenu::Tone::On,
+                    Some(false) => dmenu::Tone::Off,
+                    None if off_words.iter().any(|w| !w.is_empty() && value.starts_with(w)) => dmenu::Tone::Off,
+                    None if values.len() >= 2 => dmenu::Tone::Choice,
+                    None => dmenu::Tone::Plain,
+                };
+                let place = (toggle.is_none() && values.len() >= 2)
+                    .then(|| values.iter().position(|x| x == value).map(|i| (i + 1, values.len())))
+                    .flatten();
+                let label = if v.chinese { label.clone() } else { label.to_uppercase() };
+                let value = if v.chinese { value.clone() } else { value.to_uppercase() };
+                dmenu::MenuRow::Setting { label, value, tone, toggle, place, pending: *pending, dim: *dim }
             }
-        }
+        })
+        .collect();
+    let keys = if v.pad { PAD_KEYS } else { KEYBOARD_KEYS };
+    let hint = v.words.buttons.iter().zip(keys).rev().map(|((word, _), key)| format!("{key} {word}")).collect::<Vec<_>>().join("   ");
+    let notes = v.notes.clone();
+    dmenu::MenuView {
+        title: v.title.clone(),
+        hint,
+        tabs: v.tabs.clone(),
+        tab: v.tab,
+        hover_tab: v.hover_tab,
+        top: v.top,
+        rows,
+        picked: v.picked,
+        about_title: v.help_title.clone(),
+        about: v.help_text.clone(),
+        values: v.options.clone(),
+        choosing: v.choosing,
+        notes,
+        note: v.foot_note.clone().unwrap_or_default(),
+        build: darper_gpu::build_name().to_owned(),
+        question: v.ask_reset.then(|| dmenu::Question {
+            title: v.words.reset_title.clone(),
+            text: v.words.reset_text.clone(),
+            yes: format!("{}  {}", if v.pad { "A" } else { "ENTER" }, v.words.yes),
+            no: format!("{}  {}", if v.pad { "B" } else { "ESC" }, v.words.no),
+        }),
+        see: v.see,
+        text: v.text,
     }
-    // Where the row picked is in the list, under it at the left: "17 / 24".
-    if counter.0 > 0 {
-        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
-        let here = counter.0.to_string();
-        let rest = format!("  /  {}", counter.1);
-        c.text(geo.x(lx0), cy, &here, cf, WHITE);
-        let hw = c.width(&here, cf);
-        c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
-    }
-    // More above or below: a thin light bar at the list's right, as long as the part shown.
-    let total = content_end - top;
-    if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
-        let shown = (bottom - top) / total;
-        let t0 = top + (bottom - top) * (scroll / total);
-        let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
-    }
+}
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
-    let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
-    hy += 109.0;
-    let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
-        hy += step;
-    }
-    if v.options.len() > 1 {
-        hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
-        hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
-            if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
-            }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
-        }
-    }
-    if !v.notes.is_empty() {
-        hy += 18.0;
-        for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
-        }
-    }
-
-    // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1036.0);
-    let foot_px = geo.px(30.0);
-    let mut right = geo.x(1884.0);
-    for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
-        right -= geo.s(36.0);
-    }
-    if let Some(note) = &v.foot_note {
-        let f = (BODY_FACE, geo.px(24.0), 400);
-        let beside = right - geo.x(33.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
-        let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
-    }
-
-    // Reset the tab? Over all of it.
-    if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-            c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
-        }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
-        let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
-        }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
-    }
-    Some((w, h, c.finish()))
+/// The menu's picture for an output `w` x `h`, as Darper draws it.
+fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    dmenu::paint(&darper_view(v), w, h)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every key the layout names, with its `+`/`*` mark taken off.
+    fn layout_keys() -> Vec<&'static str> {
+        LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).flat_map(|(_, keys)| keys.iter()).map(|k| k.trim_start_matches(['+', '*'])).collect()
+    }
+
+    /// Nothing falls into "Other": every tested setting of the title is in a
+    /// Darper tab.
+    #[test]
+    fn every_tested_setting_has_a_place_in_the_layout() {
+        let keys = layout_keys();
+        let missing: Vec<&str> = darper_game::settings::SETTINGS
+            .iter()
+            .filter(|o| o.page == Page::Picture && !keys.contains(&o.key))
+            .map(|o| o.key)
+            .collect();
+        assert!(missing.is_empty(), "not in any tab: {missing:?}");
+    }
+
+    /// Every start row (Darper's rows and the base's) is shown in a tab.
+    #[test]
+    fn every_start_row_has_a_place_in_the_layout() {
+        let keys = layout_keys();
+        let missing: Vec<&str> = super::super::extra::STARTS.iter().map(|o| o.key).filter(|k| !keys.contains(k)).collect();
+        assert!(missing.is_empty(), "not in any tab: {missing:?}");
+    }
+
+    #[test]
+    fn the_mouse_is_scaled_from_the_window_to_the_output() {
+        assert_eq!(client_to_output((0, 0), (1280, 720), (2560, 1440)), Some((0, 0)));
+        assert_eq!(client_to_output((640, 360), (1280, 720), (2560, 1440)), Some((1280, 720)));
+        assert_eq!(client_to_output((1279, 719), (1280, 720), (2560, 1440)), Some((2558, 1438)));
+        assert_eq!(client_to_output((1280, 10), (1280, 720), (2560, 1440)), None);
+        assert_eq!(client_to_output((-1, 10), (1280, 720), (2560, 1440)), None);
+        assert_eq!(client_to_output((1, 1), (0, 720), (2560, 1440)), None);
+    }
+
+    #[test]
+    fn actions_are_buttons_and_nothing_else_is() {
+        assert!(is_action(&Item::Restart("look.preload")));
+        assert!(is_action(&Item::Export));
+        assert!(!is_action(&Item::Start(0)));
+    }
 
     #[test]
     fn untested_tabs() {
@@ -1748,6 +1900,25 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    /// Darper's Advanced tab is the layout's last, after Tools, and every row
+    /// of it is a start option with its label and description.
+    #[test]
+    fn the_advanced_tab_is_last_and_its_rows_are_start_options() {
+        let (name, sections) = LAYOUT.last().expect("tabs");
+        assert_eq!(*name, "look.tab.advanced");
+        assert_eq!(LAYOUT[LAYOUT.len() - 2].0, "look.tab.tools");
+        let keys: Vec<&str> = sections.iter().flat_map(|(_, keys)| keys.iter().copied()).collect();
+        assert_eq!(keys.len(), super::super::advanced::WAITING.len() + super::super::advanced::WORKING.len());
+        for k in keys {
+            let key = k.strip_prefix('+').expect("a start option");
+            assert!(super::super::extra::start(key).is_some(), "{key}");
+            for part in ["label", "about"] {
+                let id = format!("look.start.{key}.{part}");
+                assert!(darper_core::i18n::lookup(&id).is_some(), "{id}");
+            }
+        }
     }
 
     #[test]
@@ -1764,6 +1935,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn controls_tab_has_every_darper_controls_row() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
+        let keys: Vec<&str> = controls.1.iter().flat_map(|(_, items)| items.iter().copied()).collect();
+        for key in [
+            "+controls",
+            "*mnk",
+            "+mouse_capture",
+            "+english_keyboard",
+            "+native_mouse",
+            "+invert_y",
+            "+wheel_invert",
+            "+map_drag_invert",
+            "+map_key_speed",
+            "+menu_mouse",
+            "+bindings_only",
+            "+wheel_sensitivity",
+            "+wheel_hold",
+            "+map_drag_sensitivity",
+            "+vehicle_auto_center",
+            "+prompts",
+            "+dualsense",
+            "+ds_triggers",
+            "+ds_trigger_strength",
+            "+ds_haptics",
+            "+generic_pads",
+            "+hid_pads",
+        ] {
+            assert!(keys.contains(&key), "{key} not in the Controls tab");
+            if let Some(start) = key.strip_prefix('+') {
+                assert!(super::super::extra::start(start).is_some(), "{start} is no start option");
+            }
+        }
+        assert!(controls.1.iter().any(|(title, _)| *title == BINDINGS));
+    }
+
+    #[test]
+    fn key_bindings_list_every_control_with_a_label_in_every_language() {
+        let mut tabs = vec![Tab { name: "look.tab.controls", sections: vec![Section { title: BINDINGS, items: Vec::new() }] }];
+        fill_bindings(&mut tabs, mouse::Profile::Classic);
+        let items = &tabs[0].sections[0].items;
+        assert_eq!(items.len(), mouse::CONTROLS.len() + 2);
+        assert_eq!(items[0], Item::Profile);
+        assert_eq!(items[items.len() - 1], Item::ResetControls);
+        assert!(items[1..items.len() - 1].iter().enumerate().all(|(i, item)| *item == Item::Bind(i)));
+        for control in mouse::CONTROLS {
+            let key = format!("look.bind.{}", control.key);
+            assert!(darper_core::i18n::lookup(&key).is_some(), "{key} has no text");
+        }
+    }
+
     fn sample(ask_reset: bool) -> View {
         let row = |label: &str, control| Line::Row {
             label: label.into(),
@@ -1774,6 +1996,8 @@ mod tests {
             pending: true,
         };
         View {
+            hover_tab: None,
+            top: None,
             chinese: false,
             title: "DARPER SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
@@ -1791,7 +2015,6 @@ mod tests {
             see: 20,
             text: 1.0,
             words: Words {
-                options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
                 reset_title: "RESET?".into(),
                 reset_text: "text".into(),
@@ -1808,12 +2031,12 @@ mod tests {
             assert_eq!(px.len(), (w * h) as usize);
             assert!(px.iter().any(|p| p[3] == 255));
         }
-        // The background is see-through.
+        // The ground is see-through (20 %), the text is not.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
-        assert!(px.iter().any(|p| p[3] == 204));
+        assert!(px.iter().any(|p| p[3] == 204) && px.iter().any(|p| p[3] == 255));
     }
 
-    /// A picture of the look in `DARPER_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `DARPER_MENU_SHOT` (a .ppm file), to compare with Darper's.
     #[test]
     #[ignore = "writes a picture; run with DARPER_MENU_SHOT"]
     fn look_picture() {

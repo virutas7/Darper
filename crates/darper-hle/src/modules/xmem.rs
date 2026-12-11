@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -163,6 +163,16 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
 /// while [`tracking`]): the host's, and a released reservation of the
 /// title's is forgotten ([`release_reservation`]).
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    // The write-combined heap as card memory the CPU maps
+    // (`DARPER_REBAR_POOLS`, `darper_gpu::rebar_pool`): its release lets go of
+    // the pool (its heap and mapping once the work running now is done); a
+    // decommit of part of it is answered as done (the memory is not the
+    // system's to decommit); a second release, or one inside it and not at
+    // its base, fails as the host's would, without reaching the host. Each
+    // odd case is counted there.
+    if let Some(done) = darper_gpu::rebar_pool::title_free(address as usize, size, kind & MEM_RELEASE != 0, kind & MEM_DECOMMIT != 0) {
+        return BOOL::from(done);
+    }
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
@@ -412,22 +422,32 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // The title's write-combined heap as card memory the CPU maps
+    // (`DARPER_REBAR_POOLS=1` with ReBAR on, `darper_gpu::rebar_pool`): its
+    // address is ours to choose, it is committed whole, nothing watches its
+    // writes and no copy of it is made. A miss reserves it as before.
+    let pool = (constrained && darper_gpu::rebar_pool::wanted(asked_kind, flags, asked_protect, size))
+        .then(|| darper_gpu::rebar_pool::make(lowest, highest, size, requirements.Alignment))
+        .flatten();
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let mut at = match pool {
+        Some(pool) => pool as *mut c_void,
+        None => unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        },
     };
     if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
         // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
@@ -471,11 +491,13 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         darper_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
-        if tracking() && records(kind) {
+        // (A pool is no reservation of the process's: its release is ours.)
+        if tracking() && records(kind) && pool.is_none() {
             record_reservation(at as usize, size);
         }
     }
-    if on_demand && !at.is_null() {
+    // (A pool is committed whole: nothing to commit as the title allocates.)
+    if on_demand && !at.is_null() && pool.is_none() {
         darper_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     // What physical pages are mapped into, for their places

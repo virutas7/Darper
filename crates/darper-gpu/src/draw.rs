@@ -26,6 +26,9 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+// Darper's stand-ins for traced light: the draws' and dispatches' share (F1 > Lighting).
+mod lighting;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -1618,7 +1621,16 @@ pub(crate) fn take_frame() -> Vec<String> {
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+    crate::host::take(&DROPPED, &DROPPED_TAKEN)
+}
+
+/// What [`take_dropped`] took so far.
+static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Draws, mesh dispatches and dispatches recorded and not run since the
+/// start: a monotonic total, for the benchmark record (`crate::bench`).
+pub(crate) fn dropped_all() -> u64 {
+    crate::host::total(&DROPPED, &DROPPED_TAKEN)
 }
 
 /// Draws and dispatches dropped since the last [`take_dropped`].
@@ -3269,6 +3281,8 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        // A mirror's view without the title's rays (`lighting`, `crate::mirror`).
+        self.mirror_part(list, p);
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -4404,6 +4418,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque surfaces: ray tracing off (DARPER_RAYMISS_KEEP=1 runs it)");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4445,6 +4463,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // The stand-ins for traced light after the title's programs they follow (`lighting`).
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.lighting.ambient)
+            && ![x, y, z].contains(&0)
+        {
+            self.after_lighting(list, p, role);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6697,7 +6721,7 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
+    /// Draw the legacy frontend projection on its authored canvas (Darper / DexNom).
     fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
         map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
         scissors(list, &self.hud_scissors);
@@ -7043,6 +7067,10 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque surfaces: ray tracing off (DARPER_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7195,6 +7223,11 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            // The stand-in for reflections after the program that gives rays that found
+            // nothing the sky (`lighting`, `crate::ambient::Role::Miss`).
+            if let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.lighting.ambient) {
+                self.after_lighting(list, p, role);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

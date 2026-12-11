@@ -88,7 +88,6 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
@@ -106,10 +105,11 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "sensitivity", format!("{:.2}", mouse::look_sensitivity())));
     out.push(entry(CONTROLS_SECTION, "invert_y", if mouse::look_invert_y() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
+    out.push(entry(CONTROLS_SECTION, "lmb_melee", mouse::lmb_melee().ini_value()));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
-    // A preset profile is its name; only a custom layout lists its keys.
-    if profile == Profile::Custom {
+    // The Darper layout remains editable and exports the keys it uses.
+    if matches!(profile, Profile::Custom | Profile::Darper) {
         for m in mouse::CONTROLS {
             if let Some(text) = mouse::binding_text(m.key) {
                 out.push(entry(CONTROLS_SECTION, m.key, text));
@@ -123,7 +123,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; DarperCity settings export (F10 menu). Share this file and import it with\n\
+        "; Darper settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
@@ -183,7 +183,6 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 /// A value of the menu's own file to set.
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
-    Style { classic: bool },
     See(u8),
     Text(&'static str),
     Console { series_s: bool },
@@ -260,11 +259,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                "style" => match l.value.to_ascii_lowercase().as_str() {
-                    "classic" => plan.menu.push(MenuSet::Style { classic: true }),
-                    "new" => plan.menu.push(MenuSet::Style { classic: false }),
-                    _ => bad(&mut plan),
-                },
+                // Older exports name a menu style; there is only Darper's now.
+                "style" => {}
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
                     None => bad(&mut plan),
@@ -309,6 +305,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "keyboard_driving" => match flag(&l.value) {
                     Some(v) => plan.controls.keyboard_driving = Some(v),
+                    None => bad(&mut plan),
+                },
+                "lmb_melee" => match mouse::LmbMelee::parse(&l.value) {
+                    Some(mode) => plan.controls.lmb_melee = Some(mode),
                     None => bad(&mut plan),
                 },
                 "vehicle_auto_center" => match AutoCenterMode::parse(&l.value) {
@@ -390,11 +390,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::Style { classic } => {
-                if menu::classic(s) != classic {
-                    menu::switch_style(s);
-                }
-            }
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
@@ -732,7 +727,6 @@ mod tests {
         vec![
             entry(SETTINGS_SECTION, "gamma", "default"),
             entry(SETTINGS_SECTION, "upscaler", "default"),
-            entry(MENU_SECTION, "style", "new"),
             entry(MENU_SECTION, "see", "30"),
             entry(MENU_SECTION, "text", "large"),
             entry(MENU_SECTION, "advisor", "0"),
@@ -757,7 +751,7 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text("large")]);
+        assert_eq!(plan.menu, [MenuSet::See(30), MenuSet::Text("large")]);
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
@@ -771,7 +765,7 @@ mod tests {
             [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
         );
         assert_eq!(c.keyboard_driving, Some(true));
-        assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
+        assert_eq!(plan.count(), 2 + 2 + 1 + 5 + 3);
     }
 
     #[test]
@@ -789,6 +783,14 @@ mod tests {
                 assert_eq!(pick, n.checked_sub(1), "{} = {text}", def.key);
             }
         }
+    }
+
+    #[test]
+    fn an_older_export_naming_a_menu_style_imports_without_it() {
+        let text = "[darper-settings]\nversion = 1\n[menu]\nstyle = classic\nsee = 30\n";
+        let plan = plan(&parse(text).unwrap());
+        assert_eq!(plan.menu, [MenuSet::See(30)]);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
     }
 
     #[test]
@@ -812,7 +814,7 @@ mod tests {
         let skipped: Vec<&str> = plan.skipped.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             skipped,
-            ["settings.gamma", "menu.see", "menu.style", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
+            ["settings.gamma", "menu.see", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
         );
         assert_eq!(plan.ignored, ["settings.no_such_option", "menu.future_thing", "extras.x"]);
         assert_eq!(plan.count(), 1);

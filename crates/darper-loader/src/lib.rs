@@ -39,6 +39,10 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 pub mod vehicle_notch;
+/// F1 > Screen effects: no aim and speed vignette, no lens flare (Darper's).
+pub mod title_patch;
+/// F1 > Screen effects > Weather (Darper's `DARPER_WEATHER=classic`).
+pub mod weather;
 mod windows;
 
 pub use crash::{

@@ -80,9 +80,9 @@ fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("darper").join("mfg"));
         dirs.push(local.join("darper").join("mfg-unlocker"));
-        dirs.push(local.join("darner").join("mfg"));
-        // Darner's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
-        dirs.push(local.join("darner").join("mfg-unlocker"));
+        dirs.push(local.join("darper").join("mfg"));
+        // Darper's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
+        dirs.push(local.join("darper").join("mfg-unlocker"));
     }
     let mut candidates: Vec<PathBuf> = dirs
         .into_iter()

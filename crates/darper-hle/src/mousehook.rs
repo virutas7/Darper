@@ -3,8 +3,8 @@
 //! `DARPER_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
 //! camera control (`gameinput::mouse`).
 //!
-//! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
-//! TrustNo1, git.gtahub.st/trustno1/Darner): the look hook and the radial
+//! Ported from Darper (`crates/darper-hle/src/mousehook.rs`, GPL-3.0,
+//! TrustNo1, git.gtahub.st/trustno1/Darper): the look hook and the radial
 //! wheel check.
 //!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the
@@ -27,6 +27,8 @@ use darper_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
 
+pub(crate) mod menumouse;
+
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
@@ -44,7 +46,7 @@ const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon 
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
-/// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
+/// Radians per mouse count at `sensitivity = 1.0` (Darper's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
@@ -55,6 +57,10 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image, once it is known to be the build whose offsets these are (0: not),
+/// for reading its pause flags whether or not the look hook is in
+/// (`DARPER_PAUSE_IDLE_SECS`).
+static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -68,6 +74,14 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// The title's image when it is the known build (its look function's
+/// prologue matched), whether or not the camera hook is placed: for
+/// [`is_menu_or_paused`].
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+/// More pause flags and the modal dialogs' manager (build 1.0.2.1), for
+/// [`is_menu_or_paused`].
+const EXTRA_PAUSE: usize = 0x0745_3ed0;
+const UI_MODAL_MGR: usize = 0x09e2_4df8;
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -79,9 +93,19 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
 /// unless opted out via `DARPER_MOUSE_CAMERA=stick|0|off|false|emulated`.
+///
+/// F1 > Controls > DIRECT MOUSE AIM is this switch too: `DARPER_NATIVE_MOUSE=0`
+/// (Darper's name for it) keeps the mouse on the right stick whatever
+/// `DARPER_MOUSE_CAMERA` says.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("DARPER_MOUSE_CAMERA").ok().as_deref())
+    native_mouse_wanted(std::env::var("DARPER_NATIVE_MOUSE").ok().as_deref())
+        && parse_direct_camera(std::env::var("DARPER_MOUSE_CAMERA").ok().as_deref())
 });
+
+/// `DARPER_NATIVE_MOUSE`: on unless `0` (Darper's DIRECT MOUSE AIM, on by default).
+fn native_mouse_wanted(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
 /// Radians per count at `sensitivity = 1.0` (`DARPER_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("DARPER_MOUSE_CAMERA_SENS")
@@ -125,6 +149,12 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 /// Whether the direct 1:1 mouse camera hook is installed (`DARPER_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn engine_time_ms() -> Option<u32> {
+    let base = IMAGE.load(Ordering::Acquire);
+    // SAFETY: IMAGE is set only when the title layout has been matched.
+    (base != 0).then(|| unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() })
 }
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
@@ -306,11 +336,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = IMAGE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `IMAGE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -332,16 +362,100 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the idle power saver may slow the title down: the settings menu is
+/// open, the map shows, or the title is in the world (`LOCAL_PLAYER != 0`) and
+/// on a pause menu. Never during the start, the shader preload or the first
+/// load, before a local player exists (Darper's `is_pause_menu_open`).
+pub fn is_pause_menu_open() -> bool {
+    if crate::settings::menu_open() || crate::mapmouse::is_map_active() {
+        return true;
+    }
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        if *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU);
+        }
+    }
+    false
+}
+
+/// Whether a menu, the world map, the pause screen or a dialog is up, or the
+/// settings menu is open, so keys that push a stick move a selection, not the
+/// player (Darper's MAP KEY SPEED, `crate::modules::gameinput::keymenu`).
+/// False on an unknown build, which has no such flags to read.
+pub fn is_menu_or_paused() -> bool {
+    if crate::settings::is_open() || crate::mapmouse::is_map_active() {
+        return true;
+    }
+    let base = IMAGE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `IMAGE` is set only for the known build (its look function's
+    // prologue matched); the RVAs lie in its mapped `.data`, and each pointer
+    // is checked before it is read through.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+            {
+                return true;
+            }
+            // The weapon wheel is play, not a menu.
+            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
+                return false;
+            }
+        }
+        if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
+            return true;
+        }
+        let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+        ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0
+    }
+}
+
 /// Places the look hook when `DARPER_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        // The known build: its pause flags tell the idle power saver when the
+        // title sits on a pause menu.
+        READ_BASE.store(base, Ordering::Release);
+        darper_gpu::pauseidle::set_probe(is_pause_menu_open);
+        // The known build: its pause and menu flags can be read
+        // ([`is_menu_or_paused`]), hook or no hook.
+        IMAGE.store(base, Ordering::Release);
+        // SAFETY: the title build matched and its threads have not started.
+        unsafe { menumouse::install(base) };
+    }
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,
@@ -374,7 +488,16 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{native_mouse_wanted, parse_direct_camera};
+
+    #[test]
+    fn direct_mouse_aim_is_on_unless_0() {
+        assert!(native_mouse_wanted(None));
+        assert!(native_mouse_wanted(Some("")));
+        assert!(native_mouse_wanted(Some("1")));
+        assert!(!native_mouse_wanted(Some("0")));
+        assert!(!native_mouse_wanted(Some(" 0 ")));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

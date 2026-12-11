@@ -46,6 +46,19 @@
 //! A failure (the compiler, the host's objects, a format the host cannot
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
+//!
+//! # CAS (Darper's F1 SHARPENER row, `DARPER_SHARPENER=cas`)
+//!
+//! AMD's Contrast Adaptive Sharpening (`sharpen/cas.hlsl`, MIT) in NIS's
+//! place, in the same pass (the copy, the two views, the root signature:
+//! CAS reads its three constants from the front of NIS's 28), one thread
+//! for each pixel in groups of 8 by 8. CAS sharpens fine texture too, where
+//! NIS follows edges. Darper runs it on the presented 8-bit picture; here
+//! it runs where NIS does, on DLSS's picture: in SDR mode as Darper's (the
+//! colour taken as gamma 2.0), in linear HDR mode on the colour taken into
+//! [0, 1) by `c / (1 + max(c))` and back. Its weight follows the strength
+//! as Darper's does ([`cas_peak`]). Read at the start, changed by the menu
+//! at once ([`set_sharpener`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -70,6 +83,49 @@ pub fn ask(strength: f64) {
 /// The strength asked for, 0 (off) to 1.
 pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
+}
+
+/// Which sharpener: `cas`, or NIS (anything else).
+pub const SHARPENER: &str = "DARPER_SHARPENER";
+
+/// AMD's CAS (module comment).
+const CAS: &str = include_str!("sharpen/cas.hlsl");
+
+/// Pixels of a thread group of CAS (width and height).
+const CAS_GROUP: u32 = 8;
+
+fn is_cas(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("cas")
+}
+
+fn sharpener_cell() -> &'static AtomicBool {
+    static CELL: OnceLock<AtomicBool> = OnceLock::new();
+    CELL.get_or_init(|| AtomicBool::new(std::env::var(SHARPENER).is_ok_and(|v| is_cas(&v))))
+}
+
+/// Whether CAS is asked (the value set at the start or by the menu).
+pub fn cas() -> bool {
+    sharpener_cell().load(Relaxed)
+}
+
+/// The F1 menu changed the sharpener to `value` (from the next pass on).
+pub fn set_sharpener(value: &str) {
+    sharpener_cell().store(is_cas(value), Relaxed);
+}
+
+/// CAS's weight at `strength` (0 to 1): that much of AMD's most, 1/5.
+fn cas_peak(strength: f32) -> f32 {
+    -0.2 * strength.clamp(0.0, 1.0)
+}
+
+/// CAS's source in linear HDR mode (`hdr`) or SDR.
+fn cas_source(hdr: bool) -> String {
+    format!("#define CAS_HDR {}\n{CAS}", u8::from(hdr))
+}
+
+/// A pipeline's place in [`Pass::pipelines`]: NIS SDR, NIS HDR linear, CAS SDR, CAS HDR linear.
+fn kind(cas: bool, hdr: bool) -> usize {
+    usize::from(cas) * 2 + usize::from(hdr)
 }
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
@@ -204,7 +260,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -286,25 +342,34 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()],
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
+    /// The pipeline of NIS or CAS (`cas`) in the linear HDR mode (`hdr`) or
+    /// the SDR one. CAS that cannot be made is said once, and NIS runs.
+    fn pipeline(&self, device: &ID3D12Device, cas: bool, hdr: bool) -> Option<&ID3D12PipelineState> {
+        self.pipelines[kind(cas, hdr)]
             .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                let made = self.make(device, cas, hdr);
+                made.map_err(|e| {
+                    if cas {
+                        tracing::warn!("sharpening: CAS could not be made (HDR {hdr}): {e}; NIS runs in its place");
+                    } else {
+                        give_up(format!("its pipeline, HDR {hdr} ({e})"));
+                    }
+                })
+                .ok()
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, cas: bool, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let source = if cas { cas_source(hdr) } else { source(hdr) };
+        let code = crate::host::compile(&source, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -409,12 +474,22 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    // CAS where it is asked and made (F1 > Picture > Sharpener), else NIS.
+    let cas_pipeline = if cas() { pass.pipeline(&host.device, true, hdr) } else { None };
+    let cas = cas_pipeline.is_some();
+    let Some(pipeline) = cas_pipeline.or_else(|| pass.pipeline(&host.device, false, hdr)) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
+    // CAS's three constants (`sharpen/cas.hlsl`): its weight and the size, at the front.
+    let mut words = [0u32; CONSTANTS as usize];
+    if cas {
+        words[0] = cas_peak(strength).to_bits();
+        words[1] = width;
+        words[2] = height;
+    }
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -456,9 +531,17 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        if cas {
+            l.SetComputeRoot32BitConstants(0, CONSTANTS, words.as_ptr().cast(), 0);
+        } else {
+            l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+        }
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        if cas {
+            l.Dispatch(width.div_ceil(CAS_GROUP), height.div_ceil(CAS_GROUP), 1);
+        } else {
+            l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        }
     }
     list.keep(&copy);
     state.after_foreign(list);
@@ -502,4 +585,46 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `DARPER_SHARPENER` names CAS, else NIS; CAS's weight grows evenly to
+    /// AMD's most, 1/5, and no further; each pipeline has a place of its own.
+    #[test]
+    fn cas_is_asked_by_name_and_its_weight_follows_the_strength() {
+        assert!(is_cas("cas") && is_cas(" CAS "));
+        assert!(!is_cas("nis") && !is_cas(""));
+        assert_eq!(cas_peak(0.0), 0.0);
+        assert!((cas_peak(0.5) + 0.1).abs() < 1e-6);
+        assert!((cas_peak(1.0) + 0.2).abs() < 1e-6);
+        assert_eq!(cas_peak(3.0), cas_peak(1.0));
+        let kinds = [kind(false, false), kind(false, true), kind(true, false), kind(true, true)];
+        assert_eq!(kinds, [0, 1, 2, 3]);
+        assert!(cas_source(true).starts_with("#define CAS_HDR 1\n"));
+        assert!(cas_source(false).starts_with("#define CAS_HDR 0\n"));
+    }
+
+    /// The menu's choice is taken at once.
+    #[test]
+    fn the_menu_switches_the_sharpener_live() {
+        let before = cas();
+        set_sharpener("cas");
+        assert!(cas());
+        set_sharpener("");
+        assert!(!cas());
+        set_sharpener(if before { "cas" } else { "" });
+    }
+
+    /// CAS compiles with the system's compiler, in both modes.
+    #[test]
+    fn cas_compiles() {
+        use windows::core::s;
+        for hdr in [false, true] {
+            let code = crate::host::compile(&cas_source(hdr), s!("main"), s!("cs_5_1"));
+            assert!(code.is_ok_and(|c| !c.is_empty()), "HDR {hdr}");
+        }
+    }
 }

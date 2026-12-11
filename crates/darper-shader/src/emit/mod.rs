@@ -111,6 +111,7 @@ pub mod host;
 mod lower;
 mod made;
 mod own_bits;
+mod postfx;
 mod rect;
 mod sampler;
 mod shader;
@@ -122,6 +123,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
@@ -172,6 +174,33 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("DARPER_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+/// `DARPER_EARLY_DEPTH` (F1 > Advanced > Early depth test): whether a pixel
+/// program whose console code tests depth and stencil before it runs gets
+/// D3D12's early depth-stencil test too (`lower::early_depth`). On unless
+/// `0`, as Darper ships it (its launcher sets `1`). Off, the host tests
+/// after the program wherever it writes to unordered views or discards, and
+/// those writes land for pixels the test then rejects: for tests only. Part
+/// of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn early_depth_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| early_depth_from(std::env::var("DARPER_EARLY_DEPTH").ok().as_deref()))
+}
+
+/// [`early_depth_on`] for the variable's value: on unless it is `0`.
+fn early_depth_from(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+#[cfg(test)]
+#[test]
+fn early_depth_is_on_unless_0() {
+    assert!(early_depth_from(None));
+    assert!(early_depth_from(Some("1")));
+    assert!(early_depth_from(Some("")));
+    assert!(!early_depth_from(Some("0")));
+    assert!(!early_depth_from(Some(" 0 ")));
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -329,7 +358,9 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = darper_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    // The PostFX effects F1 leaves out, as this thread is asked ([`with_postfx_strips`]).
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

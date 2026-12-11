@@ -329,7 +329,9 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         }
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
-        let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
+        // (Darper's `DARPER_TEXTURE_NO_WAIT=0`: a read waits a moment for
+        // the change first, `crate::nowait`.)
+        let Some(_held) = crate::nowait::reading(src as usize, len) else {
             not_in_place(2, len);
             step_read(how::CHANGING);
             return false;

@@ -54,7 +54,29 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
+    TITLE_US.store(interval.as_micros() as u64, Ordering::Relaxed);
+    restart(paced(interval));
+    S_OK
+}
+
+/// The interval the title asked for last, in microseconds (0: none yet).
+static TITLE_US: AtomicU64 = AtomicU64::new(0);
+/// The frame-rate cap's interval when it is shorter than 60's, in microseconds
+/// (0: the title's interval stands). F1 > Picture > Frame-rate cap above 60
+/// (`DARPER_FRAME_RATE`, `unlimited` = 1000): the title takes the cap for its
+/// game clock but still asks for no interval under a sixtieth of a second.
+static CAP_US: AtomicU64 = AtomicU64::new(0);
+
+/// The interval the clock ticks at: the title's, or the cap's where shorter.
+fn paced(title: Duration) -> Duration {
+    match CAP_US.load(Ordering::Relaxed) {
+        0 => title,
+        us => title.min(Duration::from_micros(us)),
+    }
+}
+
+/// The clock from now at `interval`, after the last tick handed out.
+fn restart(interval: Duration) {
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
@@ -65,7 +87,21 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
-    S_OK
+}
+
+/// The frame-rate cap the title's settings hold, in frames a second: above 60 the
+/// clock ticks at it (a changed cap takes effect at once); 60 or less leaves the
+/// title's interval.
+pub fn set_rate_cap(fps: f64) {
+    let us = if fps > 60.0 { (1_000_000.0 / fps).round().max(1.0) as u64 } else { 0 };
+    if CAP_US.swap(us, Ordering::Relaxed) == us {
+        return;
+    }
+    tracing::info!(fps, "frame interval: the frame-rate cap paces the clock above 60 frames a second");
+    let title = TITLE_US.load(Ordering::Relaxed);
+    if title != 0 {
+        restart(paced(Duration::from_micros(title)));
+    }
 }
 
 /// Device method: events are scheduled at every tick.
@@ -99,7 +135,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: paced(SIXTIETH),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -114,6 +150,34 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval,
     )
 }
+/// The last stretch of a wait to a tick that is spun rather than slept: a sleep overshoots by
+/// up to a millisecond or two even at the 1 ms timer resolution (`timeBeginPeriod`), and a
+/// frame let go late by a varying amount stutters at a cap. 1.5 ms holds the overshoot
+/// (0.25 ms was tried elsewhere and stuttered again).
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// The part of `wait` slept and the part spun.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait > SPIN_MARGIN { (wait - SPIN_MARGIN, SPIN_MARGIN) } else { (Duration::ZERO, wait) }
+}
+
+/// Waits `wait`: sleeps all but [`SPIN_MARGIN`], then spins to the deadline.
+fn sleep_then_spin(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let (sleep, _) = sleep_spin_split(wait);
+    if !sleep.is_zero() {
+        std::thread::sleep(sleep);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -151,7 +215,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -169,6 +233,8 @@ pub(crate) extern "system" fn wait(
         darper_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::stall::start();
+        // Darper's RAM trim: its sweep and its line (`crate::ramtrim`).
+        crate::ramtrim::frame(frame);
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
@@ -202,4 +268,34 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod cap_tests {
+    #[test]
+    fn a_wait_sleeps_all_but_the_margin_and_spins_the_rest() {
+        use std::time::Duration;
+        assert_eq!(super::sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(super::sleep_spin_split(Duration::from_micros(800)), (Duration::ZERO, Duration::from_micros(800)));
+        assert_eq!(
+            super::sleep_spin_split(Duration::from_micros(16_667)),
+            (Duration::from_micros(15_167), super::SPIN_MARGIN)
+        );
+        let start = std::time::Instant::now();
+        super::sleep_then_spin(Duration::from_millis(5));
+        assert!(start.elapsed() >= Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_cap_above_sixty_paces_the_clock_and_one_below_leaves_the_title() {
+        super::set_rate_cap(1000.0);
+        assert_eq!(super::paced(super::SIXTIETH), std::time::Duration::from_micros(1000));
+        super::set_rate_cap(144.0);
+        assert_eq!(super::paced(super::SIXTIETH), std::time::Duration::from_micros(6944));
+        assert_eq!(super::paced(std::time::Duration::from_micros(5000)), std::time::Duration::from_micros(5000));
+        super::set_rate_cap(60.0);
+        assert_eq!(super::paced(super::SIXTIETH), super::SIXTIETH);
+        super::set_rate_cap(30.0);
+        assert_eq!(super::paced(std::time::Duration::from_micros(33_333)), std::time::Duration::from_micros(33_333));
+    }
 }

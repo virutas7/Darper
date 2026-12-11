@@ -50,11 +50,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::Shader;
 use super::host::GraphicsState;
 
-const FILE: &str = "created-pipelines.bin";
-const TAG: &[u8; 8] = b"VICPSOS1";
+pub(super) const FILE: &str = "created-pipelines.bin";
+pub(super) const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
-const SHADERS_FILE: &str = "created-shaders.bin";
-const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
+pub(super) const SHADERS_FILE: &str = "created-shaders.bin";
+pub(super) const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
@@ -714,7 +714,7 @@ fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
 
 /// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
 /// lowercase hex digits of `Shader::hash` without heap allocation.
-fn short_hash(full: blake3::Hash) -> u64 {
+pub(super) fn short_hash(full: blake3::Hash) -> u64 {
     let bytes = full.as_bytes();
     u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
 }
@@ -997,8 +997,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One record's body, validated in place without copying subobject payloads.
-fn listed(body: &[u8]) -> Option<Listed<'_>> {
+/// One record's body, validated in place without copying subobject payloads
+/// (also the preload's reading of one record, `super::preload`).
+pub(super) fn listed(body: &[u8]) -> Option<Listed<'_>> {
     let mut at = Reader(body);
     let mut shaders = ShaderList::new();
     for _ in 0..at.u8()? {

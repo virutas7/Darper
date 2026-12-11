@@ -220,6 +220,13 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the title's rays find the scene: host ray tracing is made and not turned off in F1
+/// (`crate::rt_mode`). The stand-ins for traced light (`crate::ambient`, `crate::mirror`)
+/// stand aside then.
+pub(crate) fn rays_found() -> bool {
+    !crate::rt_mode::off() && made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = darper_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -2074,6 +2081,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
+            if crate::rt_mode::off() && !job.top {
+                crate::rt_mode::kept(crate::rt_mode::Kept::Build);
+                continue;
+            }
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -2180,6 +2191,10 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
+    if crate::rt_mode::off() {
+        crate::rt_mode::kept(crate::rt_mode::Kept::Rehydrate);
+        return;
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2678,6 +2693,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                  inputs, the description not read"
             );
         });
+    }
+    // Ray tracing off (F1, `crate::rt_mode`): no bottom level has any bytes.
+    if crate::rt_mode::off() && header(inputs).is_ok_and(|h| !h.top) {
+        crate::rt_mode::kept(crate::rt_mode::Kept::Prebuild);
+        return Some([0; 3]);
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
