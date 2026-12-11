@@ -1,0 +1,49 @@
+[package]
+name = "darper"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+darper-core.workspace = true
+darper-pe.workspace = true
+darper-loader.workspace = true
+darper-hle.workspace = true
+darper-shader = { workspace = true, features = ["host"] }
+darper-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+darper-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+darper-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "darper-core/diagnostics",
+    "darper-gpu/diagnostics",
+    "darper-hle/diagnostics",
+    "darper-loader/diagnostics",
+    "darper-shader/diagnostics",
+]
+# A Tracy profiler client (`darper-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["darper-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`darper-gpu` `aftermath.rs`, `DARPER_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["darper-hle/aftermath"]
+
+[lints]
+workspace = true
