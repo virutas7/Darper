@@ -1,6 +1,6 @@
 # Releases
 
-Darper's releases, if any, are on [the Releases page](https://github.com/adriiicn/Darper/releases).
+Darper's releases, if any, are on [the Releases page](https://github.com/virutas7/Darper/releases).
 The project is published as-is and will probably not get new releases: build from source (see the
 [README](../README.md#building)) or use a fork.
 

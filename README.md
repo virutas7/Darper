@@ -4,7 +4,7 @@
 [Darner](https://git.gtahub.st/TrustNo1/Darner) and [LarpCity (`larp`)](https://github.com/larpcity/larp)
 into one codebase.**
 
-[![CI](https://github.com/adriiicn/Darper/actions/workflows/ci.yml/badge.svg)](https://github.com/adriiicn/Darper/actions/workflows/ci.yml)
+[![CI](https://github.com/virutas7/Darper/actions/workflows/ci.yml/badge.svg)](https://github.com/virutas7/Darper/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 ![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
@@ -134,7 +134,7 @@ Full lists: [docs/environment-variables.md](docs/environment-variables.md) (ever
 ## Building
 
 ```powershell
-git clone https://github.com/adriiicn/Darper.git
+git clone https://github.com/virutas7/Darper.git
 cd Darper
 
 # Portable release build: target\release\darper.exe

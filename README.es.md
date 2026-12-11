@@ -71,7 +71,7 @@ Requisitos: Windows 10/11 x64, Rust (rustup instala la versión de `rust-toolcha
 Visual Studio Build Tools (C++) y Windows SDK (`dxc.exe`).
 
 ```powershell
-git clone https://github.com/adriiicn/Darper.git
+git clone https://github.com/virutas7/Darper.git
 cd Darper
 cargo build --release -p darper                    # portable: target\release\darper.exe
 

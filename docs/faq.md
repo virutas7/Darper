@@ -32,7 +32,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 Two possibilities:
 1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Darper\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/adriiicn/Darper/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Darper\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\darper.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Darper\` folder.
+2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/virutas7/Darper/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Darper\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\darper.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Darper\` folder.
 
 ---
 

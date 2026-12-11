@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Darper is probably unmaintained; consider forking
-    url: https://github.com/adriiicn/Darper/fork
+    url: https://github.com/virutas7/Darper/fork
     about: Issues may never be answered. Forking and experimenting is the recommended way forward.
   - name: Troubleshooting guide
-    url: https://github.com/adriiicn/Darper/blob/main/docs/troubleshooting-and-crashes.md
+    url: https://github.com/virutas7/Darper/blob/main/docs/troubleshooting-and-crashes.md
     about: Exit codes, crash offsets and common fixes.

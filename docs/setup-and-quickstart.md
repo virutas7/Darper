@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**Darper**, `github.com/adriiicn/Darper`) contains **only** the open-source `darper.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**Darper**, `github.com/virutas7/Darper`) contains **only** the open-source `darper.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `darper.exe` outside a `Darper\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/adriiicn/Darper/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Darper\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/virutas7/Darper/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Darper\` folder to update without losing saves or caches.
 
 Expected `Darper\` folder layout:
 ```text
@@ -133,7 +133,7 @@ Darper does not require an external launcher, but if you want to build and launc
    {
      "id": "darper",
      "name": "Darper",
-     "gitUrl": "https://github.com/adriiicn/Darper.git",
+     "gitUrl": "https://github.com/virutas7/Darper.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -144,7 +144,7 @@ Darper does not require an external launcher, but if you want to build and launc
      ],
      "exe": "target\\release\\darper.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Darper (github.com/adriiicn/Darper).",
+     "notes": "Darper (github.com/virutas7/Darper).",
      "recommended": {}
    }
    ```

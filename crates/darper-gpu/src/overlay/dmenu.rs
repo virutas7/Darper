@@ -111,7 +111,7 @@ const BUTTONS_TOP: f32 = 548.0;
 const BUTTON_H: f32 = 36.0;
 const ABOUT_LEFT: f32 = 800.0;
 const FOOT_LINE: f32 = 652.0;
-const REPO: &str = "github.com/adriiicn/darper";
+const REPO: &str = "github.com/virutas7/darper";
 
 /// The scale and size of the box for a picture `height` lines high: pixels a unit (1 at 1080
 /// lines), and the box's width and height.
