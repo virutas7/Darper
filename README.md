@@ -153,6 +153,21 @@ with the same instruction sets (one built on an AVX-512 CPU will not start on a 
 `build.rs` compiles the HLSL replacement shaders in `shaders/replace/` with `dxc` and bundles them
 into the exe; `apps/darper/build_support/dxc_path.rs` explains how `dxc` is found.
 
+### Prebuilt binaries
+
+Every [release](https://github.com/virutas7/Darper/releases) has three builds of the same code, all with
+the `darper` profile (fat LTO, one codegen unit). Pick the newest your CPU supports; a build started
+on a CPU without its instruction set says so and stops instead of crashing.
+
+| Asset | `target-cpu` | Runs on |
+|---|---|---|
+| `Darper-<version>-windows-x64.zip` | `x86-64` (generic) | every 64-bit CPU |
+| `Darper-<version>-windows-x64-avx2.zip` | `x86-64-v3` (AVX2, FMA, BMI2) | Intel Haswell (4th gen) and later, AMD Zen 1 and later |
+| `Darper-<version>-windows-x64-avx512.zip` | `x86-64-v4` (AVX-512 F/BW/DQ/VL) | Intel Skylake-X, Ice/Tiger/Rocket Lake (e.g. i5-11400F), Sapphire Rapids; AMD Zen 4 and Zen 5 |
+
+To build one yourself, set `$env:RUSTFLAGS = '-C target-cpu=x86-64-v4'` (or `x86-64-v3`, or nothing)
+before `cargo build --profile darper -p darper`.
+
 ## Using it
 
 1. Put `darper.exe` **next to `game_scarlett_master.exe`** in your own copy of the game.

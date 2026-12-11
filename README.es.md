@@ -81,6 +81,18 @@ $env:DARPER_BUILD = 'v1.0.0'
 cargo build --profile darper -p darper             # target\darper\darper.exe
 ```
 
+### Binarios compilados
+
+Cada [release](https://github.com/virutas7/Darper/releases) trae tres builds del mismo código (perfil
+`darper`: LTO completo, una unidad de código). Elige la más nueva que soporte tu CPU; si arrancas una
+en una CPU sin esas instrucciones, lo avisa y se cierra en vez de fallar sin más.
+
+| Archivo | `target-cpu` | Funciona en |
+|---|---|---|
+| `Darper-<versión>-windows-x64.zip` | `x86-64` (genérica) | cualquier CPU de 64 bits |
+| `Darper-<versión>-windows-x64-avx2.zip` | `x86-64-v3` (AVX2, FMA, BMI2) | Intel Haswell (4.ª gen) o posterior, AMD Zen 1 o posterior |
+| `Darper-<versión>-windows-x64-avx512.zip` | `x86-64-v4` (AVX-512 F/BW/DQ/VL) | Intel Skylake-X, Ice/Tiger/Rocket Lake (p. ej. i5-11400F), Sapphire Rapids; AMD Zen 4 y Zen 5 |
+
 ## Usar
 
 1. Pon `darper.exe` **junto a `game_scarlett_master.exe`** en tu propia copia del juego.

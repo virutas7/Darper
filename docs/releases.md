@@ -4,7 +4,8 @@ Darper's releases, if any, are on [the Releases page](https://github.com/virutas
 The project is published as-is and will probably not get new releases: build from source (see the
 [README](../README.md#building)) or use a fork.
 
-A release asset is a zip with `darper.exe` (portable build), the `D3D12\` Agility SDK runtime
+Each release has three zips of the same code, built for three CPU levels (generic x86-64, AVX2 and
+AVX-512; see the [README](../README.md#prebuilt-binaries)). Each zip holds `darper.exe`, the `D3D12\` Agility SDK runtime
 (Microsoft redistributable) and two launchers (`Darper-SeriesS.cmd`, `Darper-SeriesX.cmd`). Copy its
 contents next to `game_scarlett_master.exe` in your own copy of the game.
 

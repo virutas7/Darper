@@ -288,6 +288,19 @@ fn main() -> Result<()> {
     // Started with nothing after its name (a double click): the game (`bare_start`).
     let given: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let bare = given.len() == 1;
+    if let Some(missing) = missing_cpu_level() {
+        let text = format!(
+            "This darper.exe was built for CPUs with {missing}, which this processor does not have.\n\
+             Download the build for your CPU (darper-x64 runs on every 64-bit CPU) from \
+             https://github.com/virutas7/Darper/releases"
+        );
+        if bare {
+            bare_start::say_and_hold(&text);
+        } else {
+            eprintln!("{text}");
+        }
+        std::process::exit(1);
+    }
     let args = if bare {
         match bare_start::play_args(&given[0]) {
             Ok(args) => args,
@@ -304,6 +317,35 @@ fn main() -> Result<()> {
         bare_start::say_and_hold(&format!("{e:?}"));
     }
     result
+}
+
+/// The instruction set a build for a CPU level (`-C target-cpu=x86-64-v3` or `x86-64-v4`) needs and
+/// this processor lacks: such a build would die at its first such instruction without a word.
+/// `None` on a generic build, or when the processor has what the build was made for. (Checked
+/// first thing; the code before it is the standard library's start, which picks its own paths.)
+fn missing_cpu_level() -> Option<&'static str> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    if !(std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512vl"))
+    {
+        return Some("AVX-512 (x86-64-v4)");
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if !(std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("bmi2"))
+    {
+        return Some("AVX2 (x86-64-v3)");
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn the_build_runs_on_the_cpu_that_built_it() {
+    assert_eq!(missing_cpu_level(), None);
 }
 
 /// The program's work for the command line `args` (the program's name first).
