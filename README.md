@@ -1,97 +1,268 @@
 # Darper
 
-**Darper** es un proyecto derivado que fusiona **Darner** y **LarpCity (`larp`)**: dos capas de
-compatibilidad (GPL-3.0-or-later) que ejecutan de forma nativa en Windows un título de Xbox Series a
-partir de los archivos que aporta el usuario. El código x86-64 del propio título corre en el PC y
-Darper hace de sistema y de gráficos de la consola (D3D12).
+**A compatibility layer that runs an Xbox Series title natively on Windows, built by merging
+[Darner](https://git.gtahub.st/TrustNo1/Darner) and [LarpCity (`larp`)](https://github.com/larpcity/larp)
+into one codebase.**
 
-**Este repositorio no contiene archivos, código ni recursos de ningún juego.** Darper no está
-afiliado ni respaldado por el desarrollador o el editor del juego.
+[![CI](https://github.com/adriiicn/Darper/actions/workflows/ci.yml/badge.svg)](https://github.com/adriiicn/Darper/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)
+![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
+![Status: unmaintained](https://img.shields.io/badge/status-unmaintained%20%E2%80%94%20fork%20it!-red.svg)
 
-## Cómo se hizo la fusión
+> 🇪🇸 **[Leer en español](README.es.md)**
 
-No es un "copiar y pegar": las dos ramas comparten un antepasado común real
-(LarpCity `0fb659f67`, la base sobre la que Darner montó su `base-next`), así que Darper es un
-**merge a tres bandas** de verdad:
+---
+
+> [!WARNING]
+> **Project status: published as-is, most likely not updated again.**
+>
+> Darper was a one-off experiment: take the two most advanced forks of the same codebase and merge
+> the best of both. It builds and its 2,200+ unit tests pass, and it is published so the work is not
+> lost, **but it will very probably not receive further updates, fixes or support.**
+>
+> **You are warmly encouraged to fork it, experiment freely, break it, fix it and make it your own.**
+> Everything is GPL-3.0-or-later: take any part you like into your own project (keeping the licence
+> and the credits). Issues and pull requests may never be answered; a fork is the way forward.
+
+---
+
+## Contents
+
+- [What Darper is](#what-darper-is)
+- [Where it comes from: a real three-way merge](#where-it-comes-from-a-real-three-way-merge)
+- [What each parent brought](#what-each-parent-brought)
+- [Requirements](#requirements)
+- [Building](#building)
+- [Using it](#using-it)
+- [Repository layout](#repository-layout)
+- [Testing](#testing)
+- [Forking and experimenting](#forking-and-experimenting)
+- [Documentation](#documentation)
+- [Legal](#legal)
+- [Licence and credits](#licence-and-credits)
+
+## What Darper is
+
+Darper runs an Xbox Series (GDK, "Scarlett") title on a Windows PC from **files you supply**.
+There is no CPU emulation: Xbox Series executables are ordinary x86-64 PE32+ images, so the title's
+own code is loaded and run natively inside Darper's process. Darper provides everything the console
+would:
+
+- **The system API** the title imports (`darper-hle`): threads, memory, files, DirectStorage,
+  audio (XMA2/Opus decoding), input (GameInput: pads, mouse and keyboard, DualSense), storage, saves.
+- **The graphics** (`darper-gpu`): the title's D3D12.X command streams translated onto host
+  Direct3D 12, with DLSS / FSR / frame generation hooked into the title's own upscaler path.
+- **The shaders** (`darper-shader`): the console's precompiled GFX10 (RDNA 2) machine code in every
+  shader container is decoded, turned into SSA IR, structured and lowered to **DXIL** for the host
+  driver: a full shader recompiler with its own bitcode writer and optimiser.
+
+**This repository contains no game files, code or assets.** You need your own copy of the game.
+
+## Where it comes from: a real three-way merge
+
+Darner and LarpCity descend from the same lineage (VIctory, then CNF's `larp`, then LarpCity).
+Darner's current line (`base-next`) was rebuilt on top of LarpCity commit `0fb659f67`, so the two
+projects share a **real common ancestor**. That made a proper three-way merge possible instead of a
+copy-paste job:
 
 ```
-* Darper: merge LarpCity (larp main d0508671) into Darner (main 2d530f88)
+*   Darper: merge LarpCity (larp main d0508671) into Darner (main 2d530f88)
 |\
-| * LarpCity main d0508671      (532 commits sobre la base)
-* | Darner main 2d530f88        (105 commits sobre la base)
+| * LarpCity main d0508671      (532 upstream commits on top of the base)
+* | Darner main 2d530f88        (105 upstream commits on top of the base)
 |/
 * common base (larp 0fb659f6)
 ```
 
-Antes del merge se renombraron los tres árboles (`darner`/`larp` -> `darper`, `DARNER_*`/`LARP_*`
--> `DARPER_*`) para que solo quedaran los conflictos reales: 45 archivos, resueltos a mano uno a uno
-(ver `MERGE.md`).
+1. All three trees were mechanically renamed to one name (`darner`/`larp` to `darper`,
+   `DARNER_*`/`LARP_*` to `DARPER_*`), so the rename itself produced no conflicts.
+2. Git merged everything it could on its own; **45 files** had real conflicts.
+3. Each conflict was resolved by hand, keeping both sides' behaviour wherever they could coexist.
+   The per-file decisions are in **[MERGE.md](MERGE.md)**.
+4. Tests broken by the merge were fixed; three LarpCity input tests that assert LarpCity's own key
+   presets (where Darper keeps Darner's) are `#[ignore]`d with the reason.
 
-## Qué trae de cada uno
+The git history keeps that structure, so `git log --graph` shows exactly what came from where.
 
-### De LarpCity (bajo nivel, traductor de shaders y rendimiento)
-- **Optimizador de bitcode DXIL** (`darper-shader/src/emit/bitcode/opt.rs`, +2.700 líneas) y
-  bajada de GFX10 a DXIL mejorada (`emit/lower.rs`, +3.600 líneas):
-  - `rawBufferLoad` sin el clamp `UMin` cuando el offset está probado dentro de rango.
-  - `FMax/FMin` sin las 9 instrucciones de orden `-0/+0` cuando es imposible (constantes, mismo
-    operando, ambos no negativos).
-  - Multiplicación "legacy" sin comparaciones cuando los factores son finitos y no negativos (deja
-    al driver emitir FFMA).
-  - Handles de heap de descriptores sin clamp cuando el índice ya está acotado.
-- Arreglos por hash de shader: `BOUNDED_SCALAR_READS`, `ROUNDED_POINT_SAMPLES`, `fog_tile_bounds`.
-- `CB_SHADER_MASK` en los pixel shaders (exports de color compactados correctamente).
-- Reloj de frames con límite de FPS a cualquier valor (#3556), espera de fence a 25 ms en vez de 1 ms.
-- `Present` bajo el lock de la cola gráfica, pool reutilizable de buffers de subida del overlay
-  (sin `CreateCommittedResource` en cada refresco), reescalado del panel por filas (caché).
-- Write-watch y registro de buffers sin pisar sombras viejas (`insert_entry`).
-- Opciones del título: HDR10 (paper white / pico de nits en vivo), FOV por vista, viñeta, grano,
-  destellos, *weather fix*, configuración recomendada para tu PC (F1 > Herramientas).
-- Thunk de `INSERTQ` (CPU sin SSE4a), `memcheck`, `sessionwatch`, `copyheaps`, `hwinfo`.
-- Ratón y teclado: clics que no se pierden entre polls, rueda con pasos separados, Tab+Q en el
-  vehículo, rueda radial por paneles (`DARPER_WHEEL_RADIAL_PANELS`), conducción con teclado en vivo.
+## What each parent brought
 
-### De Darner (renderizado, memoria y experiencia)
-- Menú F1 completo de Darner (imagen, efectos, iluminación, memoria, generación de frames, pantalla,
-  estadísticas, controles, herramientas, avanzado).
-- **CAS** (AMD FidelityFX Contrast Adaptive Sharpening), efectos de pantalla quitados en la
-  traducción del shader (`emit/postfx.rs`), LOD bias, modo sin RT con iluminación sustituta.
-- **ReBAR** (pools en memoria de vídeo visible por la CPU), guardas de memoria para tarjetas
-  pequeñas, *RAM trim*, guarda de memoria de compilación, *early depth*.
-- **Precarga de shaders** (`darper preload`), panel de estadísticas F3 por fases, 1440p nativo,
-  ritmo de frames (`DARPER_PACE`), ahorro en reposo, mandos genéricos HID y Stadia.
-- Shaders de reemplazo **dentro del exe**: basta con `darper.exe`.
-- Descarga verificada de DLSS/Streamline (firmas de NVIDIA) y FSR (SHA-256 de AMD) al primer arranque.
+### From LarpCity: low level, shader compiler, performance
+- **DXIL bitcode optimiser** (`crates/darper-shader/src/emit/bitcode/opt.rs`) and a much extended
+  GFX10 to DXIL lowering (`emit/lower.rs`), every pass bit-exact:
+  - `rawBufferLoad` without the `UMin` clamp when the offset is statically proven in bounds;
+  - `FMax`/`FMin` without the 9-instruction `-0/+0` ordering fix-up when that case is impossible;
+  - the legacy (`0 * x = 0`) multiply as a plain `fmul` when both factors are provably finite and
+    non-negative, which lets the driver fuse it into FFMA;
+  - descriptor-heap handles without the `VIEW_LIMIT` clamp when the index is already bounded.
+- Per-shader fixes by hash (bounded scalar reads, rounded point samples, fog tile bounds) and
+  `CB_SHADER_MASK` handling for compacted colour exports.
+- A frame clock that honours any frame-rate cap (even when the title keeps asking for its old
+  interval), a 25 ms fence-wait safety net instead of 1 ms timer wake-ups, `Present` under the
+  graphics-queue lock, reusable upload slots for the overlay (no resource creation per refresh),
+  cache-friendly overlay resampling, an `INSERTQ` thunk for CPUs without SSE4a.
+- Title-side options: HDR10 (live paper white / peak nits), field of view per view, vignette,
+  film grain, lens flares, the stuck-weather fix, and a **recommended settings for this PC** review.
+- Mouse and keyboard: clicks no longer lost between polls, wheel notches kept apart, Tab+Q in
+  vehicles, radial-wheel panel scrolling, keyboard driving applied live.
 
-## Compilación
+### From Darner: rendering, memory, user experience
+- Darner's full **F1 settings menu** (picture, screen effects, lighting, memory, frame generation,
+  display and info, stats, controls, tools, advanced).
+- **AMD FidelityFX CAS** sharpening, screen effects removed at shader translation time
+  (`emit/postfx.rs`), texture LOD bias, a non-RT lighting mode with stand-in ambient and reflections.
+- **Resizable BAR** support (card memory the CPU maps, write-combined pools), a small-card memory
+  guard and Series S profile for 8 GB cards, RAM trim, a compile-memory guard, early depth test.
+- **Shader preloader** (`darper preload`), per-phase frame-time panel (F3), native 1440p scene,
+  refresh-aligned pacing (`DARPER_PACE`), idle power saver, generic HID and Stadia pads.
+- Replacement shaders **bundled inside the exe**, a double-click start next to the game, and
+  verified downloads of NVIDIA DLSS/Streamline (Authenticode checked) and AMD FSR (SHA-256 checked).
 
-Requisitos: Windows 10/11 x64, Rust estable, Visual Studio Build Tools (C++) y Windows SDK (`dxc.exe`).
+Full lists: [docs/environment-variables.md](docs/environment-variables.md) (every switch) and
+[docs/history/CARRY.md](docs/history/CARRY.md) (Darner's feature ports).
+
+## Requirements
+
+| | |
+|---|---|
+| OS | Windows 10/11 x64 (the Linux/Proton scripts come from LarpCity and are untested in Darper) |
+| GPU | DirectX 12 Ultimate class with DXR, mesh shaders and `SV_Barycentrics` (NVIDIA RTX 20+, AMD RDNA 2+, Intel Arc). 8 GB VRAM minimum, 12 GB+ recommended |
+| RAM | 16 GB minimum, 32 GB recommended |
+| To build | Rust (rustup installs the toolchain pinned in `rust-toolchain.toml`), Visual Studio 2022+ Build Tools (C++), Windows 10/11 SDK (`dxc.exe`) |
+| To run | [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+## Building
 
 ```powershell
-# Build de Darper: LTO completo + 1 unidad de código, optimizado para la CPU donde se compila
-$env:RUSTFLAGS = '-C target-cpu=native'
-$env:DARPER_BUILD = 'v1.0.0'
+git clone https://github.com/adriiicn/Darper.git
+cd Darper
+
+# Portable release build: target\release\darper.exe
+cargo build --release -p darper
+
+# Darper's tuned build: whole-program (fat) LTO and a single codegen unit,
+# optimised for the CPU it is built on: target\darper\darper.exe
+$env:RUSTFLAGS    = '-C target-cpu=native'   # drop this line for an exe that runs on any x64 CPU
+$env:DARPER_BUILD = 'v1.0.0'                 # the name shown in the window title and the logs
 cargo build --profile darper -p darper
-# -> target\darper\darper.exe
 ```
 
-`cargo build --release -p darper` también funciona (perfil normal, portable).
+The tuned build takes about 15 minutes. An exe built with `target-cpu=native` only runs on CPUs
+with the same instruction sets (one built on an AVX-512 CPU will not start on a CPU without it).
 
-## Uso
+`build.rs` compiles the HLSL replacement shaders in `shaders/replace/` with `dxc` and bundles them
+into the exe; `apps/darper/build_support/dxc_path.rs` explains how `dxc` is found.
 
-Pon `darper.exe` junto a `game_scarlett_master.exe` (tu propia copia del juego) y ábrelo con doble
-clic, o desde PowerShell:
+## Using it
+
+1. Put `darper.exe` **next to `game_scarlett_master.exe`** in your own copy of the game.
+2. Optional but recommended: a `D3D12\` folder next to it with `D3D12Core.dll` and
+   `d3d12SDKLayers.dll` from the NuGet package
+   [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)
+   (`build/native/bin/x64`). Without it, Windows' own D3D12 runtime is used.
+3. NVIDIA only, once, from an **administrator** PowerShell in that folder:
+   `.\darper.exe nv-profile --mb 2048` (`--mb 1024` for 8-10 GB cards). This raises the driver's
+   shader heap and prevents `0x887A0005` device-removed crashes.
+4. Double-click `darper.exe`, or from a terminal:
+
+   ```powershell
+   .\darper.exe run .\game_scarlett_master.exe --execute --console series-s
+   ```
+
+   `series-s` suits cards with 12 GB or less, `series-x` cards with 16 GB or more.
+   `.\darper.exe recommend` tells you what fits your PC.
+5. The first start offers to download DLSS/Streamline and FSR from NVIDIA's and AMD's GitHub
+   (`darper get-dlss` / `darper get-fsr` do the same at any time). Then wait for the shader counter
+   at the top of the window to reach 100 %: input is held until it does.
+
+| Key | Action |
+|---|---|
+| `F1` / `F10` | Settings menu |
+| `F3` | Frame-time and statistics panel |
+| `F7` | First-person view |
+
+Saves and settings: `%LOCALAPPDATA%\darper\data`. Caches: `%LOCALAPPDATA%\darper\cache`.
+Logs for a bug report: `darper zip-logs`.
+
+## Repository layout
+
+```
+apps/darper/            the executable: CLI, start-up, hooks into the title, preload, launch logic
+crates/darper-core/     shared plumbing: config, folders, logging, i18n, switch registry, policy
+crates/darper-pe/       read-only PE32+ / COFF import-library analysis
+crates/darper-loader/   maps the title's x86-64 image and runs it natively (imports, TLS, CPU thunks)
+crates/darper-hle/      the Xbox system API the title imports (+ the settings menu and input)
+crates/darper-gpu/      D3D12.X command streams and GPU memory on host D3D12; upscalers, overlay
+crates/darper-shader/   DXBC + GFX10 machine code -> IR -> structured CFG -> DXIL bitcode
+crates/darper-formats/  textures (tiling, BCPack), XMA2 audio and other platform formats
+crates/darper-game/     everything specific to the title: build ids, patches, settings block
+crates/darper-pipeline/ offline conversion of the user's data into host formats (content cache)
+crates/darper-tracy/    Tracy profiler instrumentation (compiled out without the `tracy` feature)
+shaders/replace/        hand-written HLSL replacements for specific title shaders
+locales/                UI text in 11 languages
+docs/                   user and developer documentation
+tools/                  analysis scripts (frame reports, queue timing, measurements)
+linux/                  Proton/Wine launch scripts (from LarpCity, untested in Darper)
+```
+
+About 355,000 lines of Rust. Start with [docs/architecture.md](docs/architecture.md).
+
+## Testing
 
 ```powershell
-.\darper.exe run "C:\ruta\al\juego\game_scarlett_master.exe" --execute --console series-s
+cargo test --workspace                           # ~2,230 tests, no game files needed
+cargo check --workspace --features diagnostics
 ```
 
-- `F1` / `F10`: menú de ajustes de Darper. `F3`: estadísticas.
-- Partidas y ajustes: `%LOCALAPPDATA%\darper\data`. Caché: `%LOCALAPPDATA%\darper\cache`.
-- `D3D12\D3D12Core.dll` (Agility SDK 1.620.2) junto al exe activa el runtime D3D12 nuevo.
-- `darper get-dlss` / `darper get-fsr` descargan los SDK de NVIDIA / AMD.
-- NVIDIA: `darper nv-profile --mb 1024` (PowerShell como administrador) para el heap de shaders.
+Tests that need game files or a real D3D12 device are `#[ignore]`d. CI runs the same on
+`windows-latest` ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
-## Licencia y créditos
+## Forking and experimenting
 
-GPL-3.0-or-later ([LICENSE](LICENSE)). Créditos de Darner, LarpCity, VIctory y del resto de proyectos
-de los que viene el código en [NOTICE.md](NOTICE.md).
+This is the most useful thing you can do with Darper. Some starting points:
+
+- **Shader compiler:** `crates/darper-shader/src/emit/lower.rs` and `emit/bitcode/opt.rs` decide host
+  shader quality and compile time. `darper translate --jobs 8 <game dir>` runs every shader through
+  the translator and reports what it cannot handle: a ready-made benchmark.
+- **Frame pacing and CPU cost:** `crates/darper-gpu/src/host.rs` (submission, present) and
+  `frame.rs` (the title's frame clock). Build with `--profile tracy --features tracy` and attach
+  [Tracy](https://github.com/wolfpld/tracy) to see every zone.
+- **Memory:** `cardmem.rs`, `smallcard.rs`, `rebar_pool.rs`, `ramtrim.rs` in `crates/darper-gpu/src/`.
+- **Settings menu and input:** `crates/darper-hle/src/settings/` and `modules/gameinput/`.
+- What was still pending from Darner is listed in [docs/history/CARRY.md](docs/history/CARRY.md)
+  and [docs/history/PARITY.md](docs/history/PARITY.md).
+
+Practical notes for a fork: read every new switch through the switch registry
+(`darper_core::switch`), keep AMD-only or Wine-only workarounds behind `is_amd()` / `on_wine()`,
+and never commit binaries or game data (`.gitignore` already blocks `*.exe` and `*.dll`).
+More in [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+
+## Documentation
+
+| Guide | What it covers |
+|---|---|
+| [MERGE.md](MERGE.md) | How every merge conflict was resolved |
+| [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md) | Folder layout, `nv-profile`, Series S / X, saves |
+| [docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md) | Exit codes and crash offsets |
+| [docs/controls-and-input.md](docs/controls-and-input.md) | Mouse and keyboard, DualSense, `controls.ini`, `mods\` |
+| [docs/environment-variables.md](docs/environment-variables.md) | Every command and `DARPER_*` switch |
+| [docs/frame-generation.md](docs/frame-generation.md) | Which frame generator works on which card |
+| [docs/architecture.md](docs/architecture.md) | How the pieces fit together |
+| [docs/faq.md](docs/faq.md) | Common questions |
+
+Most guides were inherited from Darner and LarpCity: the release names, issue numbers and community
+links in them refer to those projects.
+
+## Legal
+
+Darper is a compatibility layer. It contains no code, data or assets of any game, and it is not
+affiliated with or endorsed by any game's developer or publisher, nor by Microsoft. Use it only with
+a copy of the game you own and in accordance with the law where you live. No support is given for
+pirated copies, and links to them are not welcome here.
+
+## Licence and credits
+
+**GPL-3.0-or-later**: see [LICENSE](LICENSE). Darper stands on the work of the Darner and LarpCity
+contributors, VIctory and its forks, CNF's original `larp` and many others: see
+**[NOTICE.md](NOTICE.md)** for the full credits. All credit for the underlying engineering goes to
+them; Darper only brought their work together.

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene (locales, line endings, binaries)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locales are valid JSON
+        shell: python
+        run: |
+          import glob, json, sys
+          bad = 0
+          for p in sorted(glob.glob('locales/*.json')):
+              try:
+                  json.load(open(p, encoding='utf-8'))
+              except Exception as e:
+                  print(f'::error file={p}::{e}')
+                  bad = 1
+          sys.exit(bad)
+      - name: Linux scripts are pure LF and parse
+        run: |
+          status=0
+          for f in $(git ls-files -- linux); do
+            if grep -q $'\r' "$f"; then echo "::error file=$f::CRLF line endings"; status=1; fi
+            case "$f" in *.sh) bash -n "$f" || status=1 ;; esac
+          done
+          exit $status
+      - name: No binaries tracked
+        run: |
+          found=$(git ls-files | grep -iE '\.(exe|dll|pdb|zip|7z|rar|iso|xvd|rpf)$' || true)
+          if [ -n "$found" ]; then echo "::error::Binary files are tracked:"; echo "$found"; exit 1; fi
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace
+      - name: Release build
+        run: cargo build --release -p darper

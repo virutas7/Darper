@@ -9,7 +9,7 @@ Darper is a merge of two GPL-3.0-or-later projects, renamed (`darper` crates, pr
 
 - **Darner** by TrustNo1 and contributors, `git.gtahub.st/TrustNo1/Darner`, branch `main` at commit
   `2d530f88` (its `base-next` line, which carries the earlier Darner `main`'s features listed in
-  [CARRY.md](CARRY.md)).
+  [docs/history/CARRY.md](docs/history/CARRY.md)).
 - **LarpCity (`larp`)** by larpcity and contributors, `github.com/larpcity/larp`, branch `main` at commit
   `d0508671`.
 - **Common ancestor:** LarpCity `0fb659f67`.
@@ -25,7 +25,7 @@ This file is the one place where the projects Darper's code comes from are named
 
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darper renamed it (crates, program, folders and `DARPER_*` switches) and carries its own changes on top.
-- **Earlier Darper:** the Darper `main` line on git.gtahub.st/TrustNo1/Darper (GPL-3.0-or-later). Its features are ported onto the new base as listed in [CARRY.md](CARRY.md).
+- **Earlier Darper:** the Darper `main` line on git.gtahub.st/TrustNo1/Darner (GPL-3.0-or-later). Its features are ported onto the new base as listed in [docs/history/CARRY.md](docs/history/CARRY.md).
 - **Earlier forks named by commit in code comments:**
   - VIctory by Marvisak and contributors, `github.com/Marvisak/VIctory` (GPL-3.0-or-later), and these forks of it:
     - VIctory-xmem (lobomfz)

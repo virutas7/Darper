@@ -25,8 +25,8 @@
 //! what it holds, and pipelines without static samplers, AMD, Intel and Wine
 //! are as before.
 //!
-//! The same idea as Darper's static sampler order (TrustNo1/Darper,
-//! GPL-3.0-or-later) and its Wine version in TrustNo1/Darper #1008.
+//! The same idea as Darper's static sampler order (TrustNo1/Darner,
+//! GPL-3.0-or-later) and its Wine version in TrustNo1/Darner #1008.
 
 use std::sync::{Mutex, OnceLock};
 

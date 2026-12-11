@@ -3025,7 +3025,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs darper supports are listed.
-const SUPPORTED_GPUS: &str = "https://git.gtahub.st/TrustNo1/Darper/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://github.com/adriiicn/Darper/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -3329,7 +3329,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() && !crate::pipeline::preload::preloading() {
             crate::slfg::init();
         }
-        tracing::info!(build = build_name(), "Darper (github.com/TrustNo1/Darper): darper build {}", build_name());
+        tracing::info!(build = build_name(), "Darper (github.com/adriiicn/Darper): darper build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native

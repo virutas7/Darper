@@ -3,7 +3,7 @@
 //! `DARPER_CONTROLS=pad`; `DARPER_MAP_MOUSE=0` turns this part off).
 //!
 //! Ported from Darper (`crates/darper-hle/src/mousehook.rs` and
-//! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darper,
+//! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
 //! release v2026.12.04.01): the map hooks and the map's share of its UI mouse
 //! state.
 //!

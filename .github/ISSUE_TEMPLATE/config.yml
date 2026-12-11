@@ -1,11 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Setup Help & Community Chat (Fluxer)
-    url: https://fluxer.gg/AIsq2bg7
-    about: Ask general installation, controls, or tuning questions on Fluxer before opening an issue.
-  - name: Troubleshooting & Crash Guide
-    url: https://git.gtahub.st/TrustNo1/Darper/blob/main/docs/troubleshooting-and-crashes.md
-    about: Check known errors (0x887A0005/0006, exit codes, black world, audio, cache) first.
-  - name: Frequently Asked Questions
-    url: https://git.gtahub.st/TrustNo1/Darper/blob/main/docs/faq.md
-    about: Read the FAQ for common questions on saves, performance, upscalers, and updates.
+  - name: Darper is probably unmaintained; consider forking
+    url: https://github.com/adriiicn/Darper/fork
+    about: Issues may never be answered. Forking and experimenting is the recommended way forward.
+  - name: Troubleshooting guide
+    url: https://github.com/adriiicn/Darper/blob/main/docs/troubleshooting-and-crashes.md
+    about: Exit codes, crash offsets and common fixes.
