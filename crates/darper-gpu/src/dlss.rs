@@ -876,10 +876,13 @@ fn the_model_folder_is_the_named_then_the_fetched_then_the_one_beside() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The folder a variable of the value `value` names: none where it is not
-/// set, empty or blank.
+/// The folder a variable of the value `value` names, without the spaces
+/// and quotes cmd keeps (`set DARPER_DLSS_PATH="D:\My Games\dlss"`): none where
+/// it is not set or nothing is left.
 fn folder_of(value: Option<String>) -> Option<String> {
-    value.filter(|folder| !folder.trim().is_empty())
+    value
+        .and_then(|v| darper_core::config::env_path_value(std::ffi::OsStr::new(&v)))
+        .map(|p| p.display().to_string())
 }
 
 #[cfg(test)]
@@ -890,6 +893,10 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     }
     let named = Some(r"C:\Darper\bin\dlss".to_owned());
     assert_eq!(folder_of(named.clone()), named);
+    for value in [r#""C:\Darper\bin\dlss""#, r"C:\Darper\bin\dlss ", r#" "C:\Darper\bin\dlss" "#] {
+        assert_eq!(folder_of(Some(value.to_owned())), named, "{value:?}");
+    }
+    assert_eq!(folder_of(Some(r#""""#.to_owned())), None);
 }
 
 /// NGX's own log lines (`DARPER_DLSS_LOG=1`).

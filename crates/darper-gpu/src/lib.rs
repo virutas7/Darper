@@ -44,6 +44,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -100,6 +101,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
@@ -138,6 +140,7 @@ pub mod adapter;
 /// F1 > Picture > Texture LOD bias (`DARPER_MIP_BIAS`, Darper's).
 pub mod mip_bias;
 mod sampler;
+mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;

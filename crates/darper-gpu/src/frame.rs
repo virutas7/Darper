@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -39,6 +39,56 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's frame-rate cap as its settings last had it, in frames a
+/// second (0: none seen, or no cap), and the interval the title last asked
+/// for. Both are read and written only with the clock locked, so that a
+/// change of one is never overwritten by what was computed before it.
+static CAP: AtomicU32 = AtomicU32::new(0);
+static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
+
+/// The interval to pace by: the cap's where there is one, else `asked`.
+/// After a change of the cap in a run, the title goes on asking for the
+/// interval it had (#3556).
+fn paced(asked: Duration, cap: u32) -> Duration {
+    match cap {
+        0 => asked,
+        fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+    }
+}
+
+/// [`paced`] with what is kept; the caller holds the clock's lock.
+fn current_interval() -> Duration {
+    let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
+    paced(asked, CAP.load(Ordering::Relaxed))
+}
+
+/// The title's settings are about to be applied with this cap.
+pub fn set_cap(fps: u32) {
+    let mut clock = clock();
+    if CAP.swap(fps, Ordering::Relaxed) == fps {
+        return;
+    }
+    if let Some(c) = clock.as_mut() {
+        let interval = current_interval();
+        tracing::info!(?interval, "frame interval: the title's new cap");
+        restart(c, interval);
+    }
+}
+
+/// The frame-rate cap the title's settings hold, in frames a second (Darner's F1 row:
+/// any cap, above 60 too, paces the clock at once). Same as [`set_cap`].
+pub fn set_rate_cap(fps: f64) {
+    let fps = if fps.is_finite() && fps > 0.0 { fps.round().min(1000.0) as u32 } else { 0 };
+    set_cap(fps);
+}
+
+/// A new interval starts from now, after the last tick handed out.
+fn restart(c: &mut Clock, interval: Duration) {
+    c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    c.start = Instant::now();
+    c.interval = interval;
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -54,54 +104,16 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
-    TITLE_US.store(interval.as_micros() as u64, Ordering::Relaxed);
-    restart(paced(interval));
-    S_OK
-}
-
-/// The interval the title asked for last, in microseconds (0: none yet).
-static TITLE_US: AtomicU64 = AtomicU64::new(0);
-/// The frame-rate cap's interval when it is shorter than 60's, in microseconds
-/// (0: the title's interval stands). F1 > Picture > Frame-rate cap above 60
-/// (`DARPER_FRAME_RATE`, `unlimited` = 1000): the title takes the cap for its
-/// game clock but still asks for no interval under a sixtieth of a second.
-static CAP_US: AtomicU64 = AtomicU64::new(0);
-
-/// The interval the clock ticks at: the title's, or the cap's where shorter.
-fn paced(title: Duration) -> Duration {
-    match CAP_US.load(Ordering::Relaxed) {
-        0 => title,
-        us => title.min(Duration::from_micros(us)),
-    }
-}
-
-/// The clock from now at `interval`, after the last tick handed out.
-fn restart(interval: Duration) {
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut clock = clock();
+    ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
+    let interval = current_interval();
+    let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval,
-        first,
+        first: 0,
     });
-}
-
-/// The frame-rate cap the title's settings hold, in frames a second: above 60 the
-/// clock ticks at it (a changed cap takes effect at once); 60 or less leaves the
-/// title's interval.
-pub fn set_rate_cap(fps: f64) {
-    let us = if fps > 60.0 { (1_000_000.0 / fps).round().max(1.0) as u64 } else { 0 };
-    if CAP_US.swap(us, Ordering::Relaxed) == us {
-        return;
-    }
-    tracing::info!(fps, "frame interval: the frame-rate cap paces the clock above 60 frames a second");
-    let title = TITLE_US.load(Ordering::Relaxed);
-    if title != 0 {
-        restart(paced(Duration::from_micros(title)));
-    }
+    restart(c, interval);
+    S_OK
 }
 
 /// Device method: events are scheduled at every tick.
@@ -135,7 +147,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: paced(SIXTIETH),
+        interval: current_interval(),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -232,6 +244,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         darper_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         // Darper's RAM trim: its sweep and its line (`crate::ramtrim`).
         crate::ramtrim::frame(frame);
@@ -271,31 +284,41 @@ pub(crate) extern "system" fn statistics(
 }
 
 #[cfg(test)]
-mod cap_tests {
+mod tests {
+    use super::*;
+
     #[test]
     fn a_wait_sleeps_all_but_the_margin_and_spins_the_rest() {
-        use std::time::Duration;
-        assert_eq!(super::sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
-        assert_eq!(super::sleep_spin_split(Duration::from_micros(800)), (Duration::ZERO, Duration::from_micros(800)));
-        assert_eq!(
-            super::sleep_spin_split(Duration::from_micros(16_667)),
-            (Duration::from_micros(15_167), super::SPIN_MARGIN)
-        );
-        let start = std::time::Instant::now();
-        super::sleep_then_spin(Duration::from_millis(5));
+        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(sleep_spin_split(Duration::from_micros(800)), (Duration::ZERO, Duration::from_micros(800)));
+        assert_eq!(sleep_spin_split(Duration::from_micros(16_667)), (Duration::from_micros(15_167), SPIN_MARGIN));
+        let start = Instant::now();
+        sleep_then_spin(Duration::from_millis(5));
         assert!(start.elapsed() >= Duration::from_millis(5));
     }
 
     #[test]
-    fn a_cap_above_sixty_paces_the_clock_and_one_below_leaves_the_title() {
-        super::set_rate_cap(1000.0);
-        assert_eq!(super::paced(super::SIXTIETH), std::time::Duration::from_micros(1000));
-        super::set_rate_cap(144.0);
-        assert_eq!(super::paced(super::SIXTIETH), std::time::Duration::from_micros(6944));
-        assert_eq!(super::paced(std::time::Duration::from_micros(5000)), std::time::Duration::from_micros(5000));
-        super::set_rate_cap(60.0);
-        assert_eq!(super::paced(super::SIXTIETH), super::SIXTIETH);
-        super::set_rate_cap(30.0);
-        assert_eq!(super::paced(std::time::Duration::from_micros(33_333)), std::time::Duration::from_micros(33_333));
+    fn the_cap_paces_in_place_of_a_stale_interval() {
+        let sixtieth = SIXTIETH;
+        assert_eq!(paced(sixtieth, 30), Duration::from_nanos(33_333_333));
+        assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
+        // No cap seen: the title's own.
+        assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
+        let interval = || clock().as_ref().map(|c| c.interval);
+        // A cap seen before the clock is made by a wait.
+        set_cap(40);
+        next_tick(ORIGIN);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        // The title asking for another interval does not undo it.
+        set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
+        assert_eq!(interval(), Some(Duration::from_millis(25)));
+        // The cap taken away: the title's last interval again.
+        set_cap(0);
+        assert_eq!(interval(), Some(Duration::from_micros(33_333)));
+        *clock() = None;
     }
 }

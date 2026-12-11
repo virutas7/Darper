@@ -8,6 +8,8 @@
 
 use std::sync::Mutex;
 
+use crate::modules::gameinput::mouse;
+
 use super::State;
 use super::menu;
 use crate::modules::gameinput::mouse;
@@ -515,7 +517,92 @@ pub(super) fn name(text: &'static str) -> &'static str {
     darper_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The index of a start option's value as kept (0, the default, when not kept).
+/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
+/// it (UTF-16 or a code page too).
+#[cfg(test)]
+fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+    controls_value_in(&mouse::decode_controls(&std::fs::read(path).ok()?), key)
+}
+
+/// `key`'s value in a `controls.ini` text as the game reads it
+/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
+/// byte order mark skipped.
+#[cfg(test)]
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
+}
+
+/// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
+/// (UTF-16 or a code page too). A file that is there but cannot be read is
+/// left as it is: written from nothing, it would lose every other line.
+#[cfg(test)]
+fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
+    let text = match std::fs::read(path) {
+        Ok(bytes) => mouse::decode_controls(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
+            return Err(e);
+        }
+    };
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
+            // (A byte order mark before the first key is kept, not taken as part of it.)
+            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
+                found = true;
+                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
+                format!("{bom}{key} = {to}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    if !found {
+        out.push(format!("{key} = {to}"));
+    }
+    std::fs::write(path, out.join("\r\n") + "\r\n")
+}
+
+/// Matches a numeric sensitivity (e.g. `1.50` from `mouse::look_sensitivity()`)
+/// against `Start::values` (e.g. `"1.5"`), returning the closest option index.
+fn sensitivity_value_index(values: &[(&str, &str)], sens: f32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (v, _))| v.parse::<f32>().ok().map(|n| (idx, (n - sens).abs())))
+        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn current_controls_index(o: &Start) -> usize {
+    match o.key {
+        "sensitivity" => sensitivity_value_index(o.values, mouse::look_sensitivity()),
+        "invert_y" => {
+            let wanted = if mouse::look_invert_y() { "1" } else { "0" };
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
+        }
+        "wheel_invert" => {
+            let wanted = if mouse::wheel_invert() { "1" } else { "0" };
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
+        }
+        "vehicle_auto_center" => {
+            let wanted = mouse::vehicle_auto_center_mode().ini_value();
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
+        }
+        "lmb_melee" => {
+            let wanted = mouse::lmb_melee().ini_value();
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or_else(|| default_of(o))
+        }
+        _ => default_of(o),
+    }
+}
+
+/// The index of a start option's active value: what goes first (environment
+/// or command line) when it fixes the option and matches a known choice,
+/// otherwise the value kept in its file (or the default when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
@@ -525,24 +612,103 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return darper_gpu::overlay::perf::size() as usize;
     }
-    let kept = match o.store {
-        Store::Menu => menu::value(s, o.key),
-        Store::Controls => match o.key {
-            "sensitivity" => {
-                let current = mouse::look_sensitivity();
-                return o.values.iter().enumerate().min_by(|(_, a), (_, b)| {
-                    let distance = |v: &str| (current - v.parse::<f32>().unwrap_or(1.0)).abs();
-                    distance(a.0).total_cmp(&distance(b.0))
-                }).map_or(0, |(idx, _)| idx);
-            }
-            "invert_y" => return usize::from(mouse::look_invert_y()),
-            "wheel_invert" => return usize::from(mouse::wheel_invert()),
-            "lmb_melee" => Some(mouse::lmb_melee().ini_value().to_owned()),
-            "vehicle_auto_center" => Some(mouse::vehicle_auto_center_mode().ini_value().to_owned()),
+    if fixed(i)
+        && let Some(raw) = o.first.and_then(first_raw)
+        && let Some(idx) = match_first_value(o, &raw)
+    {
+        return idx;
+    }
+    match o.store {
+        Store::Menu => menu::value(s, o.key)
+            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+            .unwrap_or_else(|| default_of(o)),
+        Store::Controls => current_controls_index(o),
+    }
+}
+
+/// The raw value supplied by the command line or environment for `first`, if any.
+fn first_raw(first: &str) -> Option<String> {
+    if first.starts_with("--") {
+        cli_arg_value(std::env::args(), first)
+    } else {
+        std::env::var(first).ok().filter(|v| !v.trim().is_empty())
+    }
+}
+
+/// Extracts the value of `--flag=VALUE` or `--flag VALUE` from an argument list.
+fn cli_arg_value<I: IntoIterator<Item = String>>(args: I, flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_owned());
+        }
+        if arg == flag {
+            return it.next();
+        }
+    }
+    None
+}
+
+/// Maps a raw environment-variable or command-line value for `o` onto its index
+/// in `o.values`, handling the aliases accepted by the option's runtime reader.
+fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
+
+    // `DARPER_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    if o.key == "advisor" {
+        return match lower.as_str() {
+            "1" | "true" | "on" | "yes" => find("0"),
+            "0" | "false" | "off" | "no" => find("1"),
+            _ => None,
+        };
+    }
+
+    if let Some(idx) = find(&lower) {
+        return Some(idx);
+    }
+
+    match o.key {
+        "fg_backend" => match lower.as_str() {
+            "sl" => find("streamline"),
+            "darper" => find("ngx"),
             _ => None,
         },
-    };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+        "perf_overlay" => match lower.as_str() {
+            "medium" | "on" | "true" | "yes" => find("1"),
+            "small" => find("mini"),
+            "off" | "false" | "no" => find("0"),
+            _ => None,
+        },
+        "controls" => match lower.as_str() {
+            "kbm" | "mouse" | "keyboard" => find("mnk"),
+            "gamepad" | "controller" => find("pad"),
+            _ => None,
+        },
+        "prompts" => match lower.as_str() {
+            "ps" | "ps5" | "dualsense" => find("playstation"),
+            "mnk" | "kbm" | "keyboard" => find("keys"),
+            _ => None,
+        },
+        "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
+        "panel_corner" => find(&lower.replace('_', "-")),
+        "sensitivity" => {
+            let parsed = lower.parse::<f32>().ok()?;
+            o.values
+                .iter()
+                .position(|(v, _)| v.parse::<f32>().ok().is_some_and(|cand| (cand - parsed).abs() < 1e-4))
+        }
+        _ => match lower.as_str() {
+            "true" | "on" | "yes" => find("1"),
+            "false" | "off" | "no" => find("0"),
+            _ => None,
+        },
+    }
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -559,9 +725,18 @@ pub(super) fn fixed(i: usize) -> bool {
     }
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
+}
+
+/// Whether a start option's variable, of the value `value`, chooses for it:
+/// set and not blank. Every reader of these variables takes a blank value
+/// (cmd keeps the space of `set DARPER_CONTROLS= && ...`) as unset, so it
+/// neither fixes the option here nor keeps `darper run` from taking the
+/// menu's choice.
+pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 /// The variables `darper run` set from the menu's file (not fixed by the user).
@@ -585,18 +760,29 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            let saved = match o.key {
-                "sensitivity" => mouse::set_sensitivity(value.parse().unwrap_or(1.0)),
-                "invert_y" => mouse::set_invert_y(value == "1"),
-                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
-                "lmb_melee" => mouse::set_lmb_melee(mouse::LmbMelee::parse(value).unwrap_or_default()),
-                "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(
-                    mouse::AutoCenterMode::parse(value).unwrap_or(mouse::AutoCenterMode::On)),
+            let res: Result<(), String> = match o.key {
+                "sensitivity" => value
+                    .parse::<f32>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| mouse::set_sensitivity(v).map(drop)),
+                "invert_y" => mouse::set_invert_y(value == "1").map(drop),
+                "wheel_invert" => mouse::set_wheel_invert(value == "1").map(drop),
+                "lmb_melee" => mouse::set_lmb_melee(mouse::LmbMelee::parse(value).unwrap_or_default()).map(drop),
+                "vehicle_auto_center" => mouse::AutoCenterMode::parse(value)
+                    .ok_or_else(|| format!("invalid auto-center mode: {value}"))
+                    .and_then(|m| mouse::set_vehicle_auto_center_mode(m).map(drop)),
                 _ => return,
             };
-            if let Err(e) = saved {
+            if let Err(e) = res {
                 println!("settings       menu: controls.ini not written ({e})");
             }
+            let now = o.key != "vehicle_auto_center" || crate::vehicle::auto_center_hook_active();
+            println!(
+                "settings       menu: {} -> {}{}",
+                o.key,
+                name(o.values[to].1),
+                if now { "" } else { " at the next start" }
+            );
             return;
         }
     }
@@ -920,6 +1106,20 @@ pub(super) fn set_heap(mb: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// An empty or blank variable chooses nothing, as its readers take it:
+    /// the menu's choice is used at the start and the row is not shown as
+    /// fixed by the environment.
+    #[test]
+    fn a_blank_variable_leaves_the_choice_to_the_menu() {
+        use std::ffi::OsStr;
+        for value in [None, Some(""), Some(" "), Some("\t"), Some(" \r")] {
+            assert!(!env_chooses(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["pad", " mnk ", "0"] {
+            assert!(env_chooses(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.
     #[test]
@@ -1024,5 +1224,122 @@ mod tests {
         assert_eq!(STARTS[i].first, Some("DARPER_PRELOAD_JOBS"));
         assert_eq!(STARTS[i].values[0], ("", "menu.choice.auto"));
         assert!(STARTS[i].values[1..].iter().all(|(v, _)| v.parse::<usize>().is_ok_and(|n| n > 0)));
+    }
+
+    #[test]
+    fn store_controls_matches_numeric_sensitivity_and_updates_live_store() {
+        let sens_idx = start("sensitivity").expect("sensitivity start");
+        let inv_idx = start("invert_y").expect("invert_y start");
+        let wheel_idx = start("wheel_invert").expect("wheel_invert start");
+        let ac_idx = start("vehicle_auto_center").expect("vehicle_auto_center start");
+
+        // `1.50` written by `mouse::set_sensitivity` must match `"1.5"` in STARTS.
+        assert_eq!(
+            STARTS[sens_idx].values[sensitivity_value_index(STARTS[sens_idx].values, 1.50)].0,
+            "1.5"
+        );
+        assert_eq!(
+            STARTS[sens_idx].values[sensitivity_value_index(STARTS[sens_idx].values, 1.00)].0,
+            "1"
+        );
+
+        let _guard = mouse::isolate_store_for_test("extra-live");
+        let mut s = State {
+            path: std::env::temp_dir().join("darper-extra-live-dummy.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let pick_15 = STARTS[sens_idx].values.iter().position(|(v, _)| *v == "1.5").unwrap();
+        set(&mut s, sens_idx, pick_15);
+        assert!((mouse::look_sensitivity() - 1.5).abs() < 1e-4);
+        assert_eq!(current(&s, sens_idx), pick_15);
+
+        set(&mut s, inv_idx, 1);
+        assert!(mouse::look_invert_y());
+        assert_eq!(current(&s, inv_idx), 1);
+
+        set(&mut s, wheel_idx, 1);
+        assert!(mouse::wheel_invert());
+        assert_eq!(current(&s, wheel_idx), 1);
+
+        let pick_auto = STARTS[ac_idx].values.iter().position(|(v, _)| *v == "auto").unwrap();
+        set(&mut s, ac_idx, pick_auto);
+        assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
+        assert_eq!(current(&s, ac_idx), pick_auto);
+    }
+
+    #[test]
+    fn env_and_cli_values_map_to_start_option_choices() {
+        let by_key = |k: &str| &STARTS[start(k).unwrap_or_else(|| panic!("missing start {k}"))];
+        let val = |k: &str, raw: &str| {
+            let o = by_key(k);
+            match_first_value(o, raw).map(|idx| o.values[idx].0)
+        };
+
+        assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
+        assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+        assert_eq!(val("fg_backend", "sl"), Some("streamline"));
+        assert_eq!(val("fg_backend", "ngx"), Some("ngx"));
+        assert_eq!(val("fg_backend", "darper"), Some("ngx"));
+        assert_eq!(val("fg_backend", "unknown"), None);
+
+        assert_eq!(val("advisor", "1"), Some("0"));
+        assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "0"), Some("1"));
+        assert_eq!(val("advisor", "off"), Some("1"));
+
+        assert_eq!(val("mfg_unlocker", "1"), Some("1"));
+        assert_eq!(val("mfg_unlocker", "true"), Some("1"));
+        assert_eq!(val("perf_overlay", "medium"), Some("1"));
+        assert_eq!(val("perf_overlay", "small"), Some("mini"));
+        assert_eq!(val("panel_scale", "120%"), Some("120"));
+        assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
+        assert_eq!(val("sensitivity", "1.0"), Some("1"));
+        assert_eq!(val("stream_budget", "4000"), Some("4000"));
+
+        let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            cli_arg_value(args(&["darper", "run", "--stream-budget=4000"]), "--stream-budget").as_deref(),
+            Some("4000")
+        );
+        assert_eq!(
+            cli_arg_value(args(&["darper", "run", "--card-budget", "8192"]), "--card-budget").as_deref(),
+            Some("8192")
+        );
+    }
+
+    #[test]
+    fn current_shows_env_override_when_fixed_by_environment() {
+        let fg_idx = start("fg_backend").expect("fg_backend");
+        let dir = std::env::temp_dir().join(format!("darper-extra-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let prev = std::env::var_os("DARPER_FG_BACKEND");
+        // SAFETY: isolated single-var test, restored before returning.
+        unsafe { std::env::set_var("DARPER_FG_BACKEND", "streamline") };
+        let shown = STARTS[fg_idx].values[current(&s, fg_idx)].0;
+        let is_fixed = fixed(fg_idx);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("DARPER_FG_BACKEND", v) },
+            None => unsafe { std::env::remove_var("DARPER_FG_BACKEND") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(is_fixed);
+        assert_eq!(shown, "streamline");
     }
 }

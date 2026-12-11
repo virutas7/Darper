@@ -572,6 +572,22 @@ mod sampler {
         }
     }
 
+    fn memory_usage_text(used: u64, total: u64) -> String {
+        format!("{:.1} / {:.1} GB", gb(used), gb(total))
+    }
+
+    /// Available and total physical RAM, sampled only when the F9 panel refreshes.
+    fn physical_memory() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        // SAFETY: MEMORYSTATUSEX is plain data filled by the Win32 call.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: dwLength is initialized to the exact structure size.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        ok.then_some((status.ullAvailPhys, status.ullTotalPhys))
+    }
+
     impl Sampler {
         /// The per-phase bar's new sample: the thread that presents is the
         /// frame's (the most time in the title's present, else the most of
@@ -1138,6 +1154,16 @@ mod sampler {
             // The frame's phases (Darper's per-phase bar, F3).
             let frame_ms = if n > 0 { sum / n as f32 } else { 0.0 };
             self.phase_rows(&mut rows, frame_ms);
+            // System physical RAM (used / installed), separate from the
+            // process's committed private memory below.
+            if let Some((available, total)) = physical_memory() {
+                let used = total.saturating_sub(available);
+                rows.push(line(
+                    "RAM",
+                    memory_usage_text(used, total),
+                    Tone::Value,
+                ));
+            }
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
             // physical memory or not, so it reads above the resident figure
@@ -1244,5 +1270,25 @@ mod sampler {
         let (game, pc) = cpu_percent((0, 0, 0), (10_000_000, 5, 10), 1.0, 8.0);
         assert!((game - 12.5).abs() < 1e-9);
         assert!((pc - 50.0).abs() < 1e-9);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{memory_usage_text, physical_memory};
+
+        #[test]
+        fn memory_usage_text_shows_used_and_total_in_gib() {
+            const GIB: u64 = 1 << 30;
+            assert_eq!(memory_usage_text(8 * GIB, 32 * GIB), "8.0 / 32.0 GB");
+        }
+
+        #[test]
+        fn physical_memory_reports_sane_totals() {
+            let (available, total) =
+                physical_memory().expect("GlobalMemoryStatusEx should report physical memory");
+            assert!(total > 0);
+            assert!(available <= total);
+        }
+        }
     }
 }
