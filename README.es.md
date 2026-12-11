@@ -38,18 +38,131 @@ la consola:
 
 **Este repositorio no contiene archivos, código ni recursos de ningún juego.**
 
-## Cómo se hizo: un merge a tres bandas de verdad
+## Cómo se hizo el merge
 
-Darner y LarpCity vienen del mismo linaje, y la línea actual de Darner se reconstruyó sobre el
-commit `0fb659f67` de LarpCity: comparten un **antepasado común real**. Por eso se pudo hacer un
-merge de verdad y no un copiar y pegar:
+Darner y LarpCity vienen del mismo linaje (VIctory, luego el `larp` de CNF, luego LarpCity). La
+línea actual de Darner (`base-next`) se reconstruyó sobre el commit `0fb659f67` de LarpCity, así
+que los dos proyectos comparten un **ancestro común real**. Eso es lo que permitió un merge a tres
+bandas de verdad en lugar de copiar archivos de uno a otro. El resultado queda en el historial:
 
-1. Los tres árboles se renombraron igual (`darner`/`larp` a `darper`, `DARNER_*`/`LARP_*` a `DARPER_*`).
-2. Git fusionó solo todo lo que pudo; **45 archivos** tenían conflictos reales.
-3. Cada conflicto se resolvió a mano, manteniendo el comportamiento de los dos lados siempre que
-   podían convivir. Todas las decisiones están en **[MERGE.md](MERGE.md)**.
+```
+*   897b0a5  Darper: merge LarpCity (larp main d0508671) into Darner (main 2d530f88)
+|\
+| * 63396f2  LarpCity main d0508671      (532 commits sobre la base)
+* | bab4708  Darner main 2d530f88        (105 commits sobre la base)
+|/
+* 476373c  common base (larp 0fb659f6)
+```
 
-El historial de git conserva esa estructura (`git log --graph`).
+### Paso 1: elegir los tres árboles
+
+Un merge a tres bandas necesita tres versiones, no dos:
+
+| Papel | Origen | Commit |
+|---|---|---|
+| Base (ancestro común) | LarpCity | `0fb659f67` |
+| "Ours" | Darner `main` | `2d530f88` |
+| "Theirs" | LarpCity `main` | `d0508671` |
+
+Con la base, git sabe *quién* cambió cada línea. Si solo la cambió Darner, se queda la de Darner; si
+solo LarpCity, la de LarpCity; y solo las líneas que cambiaron **los dos** son conflicto. Sin la
+base, cualquier diferencia sería un conflicto.
+
+### Paso 2: renombrar los tres árboles a un solo nombre antes de juntar
+
+Cada proyecto usa su nombre en todas partes: crates (`darner-gpu` frente a `larp-gpu`), rutas,
+variables `DARNER_*` / `LARP_*`, textos de log. Tal cual, casi todos los archivos habrían chocado
+solo por el nombre. Así que primero un script reescribió los tres árboles:
+
+- `darner` → `darper`, `Darner` → `Darper`, `DARNER` → `DARPER` en Darner;
+- `larp` → `darper`, `Larp` → `Darper`, `LARP` → `DARPER` en LarpCity **y también en la base**;
+- tanto en las **rutas** como en el **contenido** de cada archivo UTF-8; los binarios se copiaron sin tocar.
+
+Renombrar la base igual es el detalle clave: así, para git el cambio de nombre "no es un cambio" y
+solo quedan las diferencias reales de código.
+
+### Paso 3: reconstruir el historial y hacer el merge
+
+```powershell
+git init Darper; cd Darper
+# 1. la base renombrada
+git add -A; git commit -m "common base (larp 0fb659f6)"
+# 2. Darner en una rama y LarpCity en otra, las dos saliendo de la base
+git switch -c darner;          <copiar Darner renombrado>;   git add -A; git commit -m "Darner main 2d530f88"
+git switch -c larpcity <base>; <copiar LarpCity renombrado>; git add -A; git commit -m "LarpCity main d0508671"
+# 3. el merge, enseñando la base en cada conflicto
+git switch darner
+git -c merge.conflictStyle=diff3 merge larpcity
+```
+
+Con `diff3`, cada conflicto muestra tres versiones (ours `<<<<<<<`, base `|||||||`, theirs
+`>>>>>>>`), así que cada decisión se toma sabiendo qué cambió realmente cada lado. Git juntó todo lo
+demás solo; quedaron **45 archivos** con conflictos reales.
+
+### Paso 4: resolver los 45 conflictos
+
+La regla para cada bloque: **quedarse con el comportamiento de los dos siempre que puedan
+convivir**, y elegir un lado solo cuando se excluyen (normalmente el cambio de más bajo nivel o
+mejor medido). Se hizo de forma reproducible, sin editar marcadores a mano:
+
+1. Un script sacaba cada bloque en conflicto de un archivo con su contexto.
+2. Cada bloque recibía una decisión en una pequeña especificación: `ours`, `theirs`, `both`,
+   `theirs+ours`, `base` o un texto escrito a mano.
+3. Otro script aplicaba la especificación y comprobaba que había tantas decisiones como bloques,
+   para que ningún conflicto se colara sin resolver.
+
+Algunos ejemplos (los 45 están en **[MERGE.md](MERGE.md)**):
+
+- **Traducción de shaders** (`darper-shader/src/emit/lower.rs`): el DXIL más rápido de LarpCity
+  (atajos de FMax/FMin y de la multiplicación legacy, handles de heap acotados) con el early depth
+  test y la eliminación de efectos de pantalla de Darner alrededor.
+- **Reloj de frames** (`darper-gpu/src/frame.rs`): el reloj de LarpCity que respeta cualquier límite
+  de FPS más la espera "dormir y luego girar" de Darner. `set_rate_cap` de Darner llama ahora a
+  `set_cap` de LarpCity.
+- **Present** (`darper-gpu/src/host.rs`): el ritmo alineado al refresco de Darner, presentado a través
+  del bloqueo de la cola gráfica de LarpCity.
+- **Overlay**: los huecos de subida reutilizables de LarpCity con el plan B de Darner ("volver a
+  dibujar la última imagen") cuando no hay memoria de subida.
+- **Controles** (`gameinput/mouse.rs`): la distribución de teclas de Darner, con los clics que ya no se
+  pierden, las muescas de rueda separadas y la conducción con teclado de LarpCity. Las teclas
+  `right_stick_*` de LarpCity pasan a ser alias de `look_*` de Darner, así que los `controls.ini` de
+  ambos siguen valiendo.
+- **Traducciones** (`locales/*.json`, 11 idiomas, 1.137 mensajes): no se juntaron como texto, sino
+  leyendo el JSON y juntando **clave por clave** contra la base. Si solo un lado cambió una clave,
+  gana ese lado; si los dos la cambiaron distinto, se queda el texto de Darner.
+
+### Paso 5: que compile y pasen los tests
+
+El commit del merge compilaba, pero algunos tests seguían comprobando nombres o ajustes de uno de
+los padres. Un commit posterior (`88e36cc`) los puso de acuerdo: alias `look_*` = `right_stick_*`,
+el cambio de lado del HUD y rutas renombradas. Tres tests de LarpCity comprueban sus propios ajustes
+de teclas, que Darper sustituye a propósito por los de Darner; se marcaron `#[ignore]` con el motivo
+en vez de borrarlos.
+
+```powershell
+cargo test --workspace     # 2.232 pasan, 0 fallan
+```
+
+### Paso 6: la compilación de Darper
+
+- Un perfil de Cargo `darper` sobre `release`: `lto = "fat"` (optimización de todo el programa entre
+  todos los crates) y `codegen-units = 1` (el optimizador ve cada crate como una sola unidad).
+- Tres compilaciones del mismo código en cada release: `x86-64` genérico, `x86-64-v3` (AVX2/FMA/BMI2)
+  y `x86-64-v4` (AVX-512). Así el compilador puede usar las instrucciones anchas en todo el código, no
+  solo en las partes que ya las detectaban en tiempo de ejecución.
+- Una comprobación al arrancar (`missing_cpu_level()` en `apps/darper/src/main.rs`): un exe compilado
+  para un nivel de CPU pregunta primero al procesador (`is_x86_feature_detected!`) por cada juego de
+  instrucciones de ese nivel y, si falta alguno, dice cuál y se para, en vez de cerrarse de golpe en
+  la primera instrucción no soportada.
+
+### Compruébalo tú mismo
+
+```powershell
+git log --graph --oneline            # la estructura de arriba
+git diff 476373c bab4708 --stat      # lo que cambió Darner sobre la base
+git diff 476373c 63396f2 --stat      # lo que cambió LarpCity sobre la base
+git show 897b0a5 --cc                # cómo se resolvió cada conflicto, bloque a bloque
+```
 
 ## Qué aporta cada uno
 

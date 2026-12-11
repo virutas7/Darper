@@ -30,7 +30,7 @@ into one codebase.**
 ## Contents
 
 - [What Darper is](#what-darper-is)
-- [Where it comes from: a real three-way merge](#where-it-comes-from-a-real-three-way-merge)
+- [How the merge was done](#how-the-merge-was-done)
 - [What each parent brought](#what-each-parent-brought)
 - [Requirements](#requirements)
 - [Building](#building)
@@ -59,31 +59,128 @@ would:
 
 **This repository contains no game files, code or assets.** You need your own copy of the game.
 
-## Where it comes from: a real three-way merge
+## How the merge was done
 
 Darner and LarpCity descend from the same lineage (VIctory, then CNF's `larp`, then LarpCity).
 Darner's current line (`base-next`) was rebuilt on top of LarpCity commit `0fb659f67`, so the two
-projects share a **real common ancestor**. That made a proper three-way merge possible instead of a
-copy-paste job:
+projects share a **real common ancestor**. That is what made a proper three-way merge possible
+instead of copying files from one into the other. The result is kept in the git history:
 
 ```
-*   Darper: merge LarpCity (larp main d0508671) into Darner (main 2d530f88)
+*   897b0a5  Darper: merge LarpCity (larp main d0508671) into Darner (main 2d530f88)
 |\
-| * LarpCity main d0508671      (532 upstream commits on top of the base)
-* | Darner main 2d530f88        (105 upstream commits on top of the base)
+| * 63396f2  LarpCity main d0508671      (532 upstream commits on top of the base)
+* | bab4708  Darner main 2d530f88        (105 upstream commits on top of the base)
 |/
-* common base (larp 0fb659f6)
+* 476373c  common base (larp 0fb659f6)
 ```
 
-1. All three trees were mechanically renamed to one name (`darner`/`larp` to `darper`,
-   `DARNER_*`/`LARP_*` to `DARPER_*`), so the rename itself produced no conflicts.
-2. Git merged everything it could on its own; **45 files** had real conflicts.
-3. Each conflict was resolved by hand, keeping both sides' behaviour wherever they could coexist.
-   The per-file decisions are in **[MERGE.md](MERGE.md)**.
-4. Tests broken by the merge were fixed; three LarpCity input tests that assert LarpCity's own key
-   presets (where Darper keeps Darner's) are `#[ignore]`d with the reason.
+### Step 1: pick the three trees
 
-The git history keeps that structure, so `git log --graph` shows exactly what came from where.
+A three-way merge needs three snapshots, not two:
+
+| Role | Source | Commit |
+|---|---|---|
+| Base (common ancestor) | LarpCity | `0fb659f67` |
+| Ours | Darner `main` | `2d530f88` |
+| Theirs | LarpCity `main` | `d0508671` |
+
+With the base, git can tell for every line *who* changed it. A line changed only by Darner takes
+Darner's version, a line changed only by LarpCity takes LarpCity's, and only lines changed by
+**both** become conflicts. Without the base, every difference would be a conflict.
+
+### Step 2: rename all three trees to one name before merging
+
+Each project calls itself by its own name everywhere: crate names (`darner-gpu` vs `larp-gpu`),
+paths, `DARNER_*` / `LARP_*` environment switches, log text. Merged as they were, almost every
+file would have conflicted on the name alone. So a small script first rewrote the three trees:
+
+- `darner` → `darper`, `Darner` → `Darper`, `DARNER` → `DARPER` in Darner;
+- `larp` → `darper`, `Larp` → `Darper`, `LARP` → `DARPER` in LarpCity **and in the base**;
+- both in file **paths** and in the **contents** of every UTF-8 file; binary files were copied untouched.
+
+Renaming the base the same way is the key detail: after it, the rename is "no change" for git, and
+only real code differences are left.
+
+### Step 3: rebuild the history and merge
+
+```powershell
+git init Darper; cd Darper
+# 1. the renamed base
+git add -A; git commit -m "common base (larp 0fb659f6)"
+# 2. Darner on one branch, LarpCity on another, both starting at the base
+git switch -c darner;          <copy renamed Darner>;   git add -A; git commit -m "Darner main 2d530f88"
+git switch -c larpcity <base>; <copy renamed LarpCity>; git add -A; git commit -m "LarpCity main d0508671"
+# 3. the merge, showing the base in every conflict
+git switch darner
+git -c merge.conflictStyle=diff3 merge larpcity
+```
+
+`diff3` conflict markers show three versions of every conflicting hunk (ours `<<<<<<<`, base
+`|||||||`, theirs `>>>>>>>`), so each decision can be made knowing what each side actually changed.
+Git merged everything else on its own; **45 files** were left with real conflicts.
+
+### Step 4: resolve the 45 conflicts
+
+The rule for every hunk: **keep both behaviours wherever they can coexist**, and pick one side only
+when they truly exclude each other (then usually the side with the lower-level or better-measured
+change). The work was done in a reproducible way rather than by editing markers by hand:
+
+1. A helper printed every conflict hunk of a file with its context.
+2. Each hunk got a decision in a small spec: `ours`, `theirs`, `both`, `theirs+ours`, `base` or a
+   hand-written replacement.
+3. A second helper applied the spec and checked that the number of decisions matched the number of
+   hunks, so no conflict could be skipped silently.
+
+Some examples (all 45 are in **[MERGE.md](MERGE.md)**):
+
+- **Shader lowering** (`darper-shader/src/emit/lower.rs`): LarpCity's faster DXIL (FMax/FMin and
+  legacy-multiply fast paths, bounded heap handles) with Darner's early depth test and screen-effect
+  removal kept around it.
+- **Frame clock** (`darper-gpu/src/frame.rs`): LarpCity's clock that honours any frame-rate cap plus
+  Darner's sleep-then-spin wait. Darner's `set_rate_cap` now calls LarpCity's `set_cap`.
+- **Present** (`darper-gpu/src/host.rs`): Darner's refresh-aligned pacing, presented through
+  LarpCity's graphics-queue lock.
+- **Overlay**: LarpCity's reusable upload slots with Darner's "draw the last picture again"
+  fallback when there is no upload memory.
+- **Input** (`gameinput/mouse.rs`): Darner's key layout, with LarpCity's sticky clicks, separate wheel
+  notches and keyboard driving on top. LarpCity's `right_stick_*` keys became aliases of Darner's
+  `look_*` keys, so both projects' `controls.ini` files keep working.
+- **Translations** (`locales/*.json`, 11 languages, 1,137 messages): not merged as text but parsed as
+  JSON and merged **key by key** against the base. If only one side changed a key, that side wins;
+  if both changed it differently, Darner's text is kept.
+
+### Step 5: make it build and pass the tests
+
+The merge commit compiled, but some tests still asserted one parent's names or presets. A follow-up
+commit (`88e36cc`) reconciled them: the `look_*` = `right_stick_*` bindings, the HUD side switch and
+paths renamed by the merge. Three LarpCity input tests check LarpCity's own key presets, which
+Darper deliberately replaces with Darner's; they are `#[ignore]`d with that reason instead of deleted.
+
+```powershell
+cargo test --workspace     # 2,232 passed, 0 failed
+```
+
+### Step 6: the Darper build
+
+- A `darper` Cargo profile on top of `release`: `lto = "fat"` (whole-program optimisation across
+  all crates) and `codegen-units = 1` (the optimiser sees each crate as one unit).
+- Three builds of the same code per release: generic `x86-64`, `x86-64-v3` (AVX2/FMA/BMI2) and
+  `x86-64-v4` (AVX-512). The compiler can then use the wider instructions everywhere, not only in
+  the code paths that already check for them at run time.
+- A start-up check (`missing_cpu_level()` in `apps/darper/src/main.rs`): an exe built for a CPU level
+  first asks the processor (`is_x86_feature_detected!`) for every instruction set of that level and,
+  if one is missing, says which one and stops, instead of crashing on the first unsupported
+  instruction.
+
+### Checking it yourself
+
+```powershell
+git log --graph --oneline            # the structure above
+git diff 476373c bab4708 --stat      # what Darner changed on top of the base
+git diff 476373c 63396f2 --stat      # what LarpCity changed on top of the base
+git show 897b0a5 --cc                # how every conflict was resolved, hunk by hunk
+```
 
 ## What each parent brought
 
