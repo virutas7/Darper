@@ -1289,6 +1289,5 @@ mod sampler {
             assert!(total > 0);
             assert!(available <= total);
         }
-        }
     }
 }

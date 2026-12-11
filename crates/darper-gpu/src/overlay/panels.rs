@@ -91,6 +91,10 @@ pub fn shows(part: Part) -> bool {
     hidden() & 1 << part as u32 == 0
 }
 
+/// The switch read as `hud_side` (through [`var`]) when the panels' own corner is not set.
+#[allow(dead_code)]
+const HUD_SIDE_SWITCH: &str = "DARPER_HUD_SIDE";
+
 /// The corner: whether it is on the right, and whether at the bottom.
 pub fn sides() -> (bool, bool) {
     let mut c = CORNER.load(Ordering::Relaxed);

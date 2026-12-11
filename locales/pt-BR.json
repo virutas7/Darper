@@ -1141,6 +1141,7 @@
         "setting.vignette.about": "Os cantos e as bordas escurecidos da imagem, inclusive ao mirar ou andar rápido. Desligado os remove. Somente versão 1.0.2.1.",
         "setting.vignette.label": "Vinheta",
         "setting.weather_fix.about": "Experimental: corrige o clima travado do jogo: retenções de clima expiradas, bloqueios de clima deixados por scripts e a estação do capítulo da história alcançado. O clima continua mudando devagar, conforme o cronograma do próprio jogo. Somente versão 1.0.2.1 do jogo.",
-        "setting.weather_fix.label": "Correção do clima"
+        "setting.weather_fix.label": "Correção do clima",
+        "look.section.title_effects": "Efeitos do jogo"
     }
 }

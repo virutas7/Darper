@@ -1030,7 +1030,7 @@ mod tests {
         let symbols = ask(3, &name, &two);
         assert_eq!(symbols.len(), 1);
         assert_ne!(symbols, served);
-        assert_eq!(InMemory::parse(&symbols[0]).unwrap().tag, "darner:our.movie");
+        assert_eq!(InMemory::parse(&symbols[0]).unwrap().tag, "darper:our.movie");
         // The title's own Xbox pictures are served as our copy too, so that
         // it carries every look's alternate classes.
         want(None);

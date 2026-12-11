@@ -12,7 +12,6 @@ use crate::modules::gameinput::mouse;
 
 use super::State;
 use super::menu;
-use crate::modules::gameinput::mouse;
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

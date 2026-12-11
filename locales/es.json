@@ -1143,6 +1143,7 @@
         "setting.vignette.about": "Las esquinas y los bordes oscurecidos de la imagen, también al apuntar o ir rápido. Desactivado los quita. Solo versión 1.0.2.1.",
         "setting.vignette.label": "Viñeteado",
         "setting.weather_fix.about": "Experimental: corrige el clima atascado del juego: retenciones de clima caducadas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado. El clima sigue cambiando despacio, según el calendario del propio juego. Solo versión 1.0.2.1 del juego.",
-        "setting.weather_fix.label": "Corrección del clima"
+        "setting.weather_fix.label": "Corrección del clima",
+        "look.section.title_effects": "Efectos del juego"
     }
 }

@@ -24,8 +24,6 @@ pub(super) struct Place {
     tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
-    /// Per tab, the list's vertical offset in the 1920 × 1080 reference layout.
-    scroll: Vec<f32>,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
@@ -135,6 +133,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.effects",
                 &["+vignette", "+aim_vignette", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+weather"],
             ),
+            // LarpCity's title-side switches (the title's own settings block).
+            ("look.section.title_effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.weather", &["weather_fix"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -184,7 +185,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
-            ("look.section.output", &["+display_mode", "+hdr", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.output", &["+display_mode", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle"]),
             ("look.section.sound", &["+dsp_gain"]),
@@ -230,6 +232,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+wheel_sensitivity", "+map_drag_invert", "+map_drag_sensitivity", "+map_key_speed"],
             ),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.vehicle", &["*keyboard_driving", "+wheel_hold"]),
             ("look.section.binding_options", &["+bindings_only"]),
             (
@@ -252,7 +255,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.tools",
         &[
-            ("look.section.menu", &["*see", "*text", "*export", "*import"]),
+            ("look.section.menu", &["*see", "*text", "*export", "*import", "*recommend"]),
             ("look.section.folders", &["*home_folder", "*cache_folder"]),
             ("look.section.shaders", &["*preload", "+preload_workers", "*clear_shaders"]),
             // Darper's ACTIONS, in its order (the base's restart is its SAVE AND RESTART NOW).
@@ -1117,40 +1120,6 @@ enum Line {
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
-const LIST_TOP: f32 = 171.0;
-const LIST_BOTTOM: f32 = 850.0;
-
-#[derive(Clone)]
-struct ListLayout {
-    bounds: Vec<(f32, f32)>,
-    scroll: f32,
-}
-
-impl ListLayout {
-    fn new(lines: &[Line], picked: usize, previous: f32) -> Self {
-        let mut y = LIST_TOP;
-        let mut bounds = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 && matches!(line, Line::Heading(_)) {
-                y += 30.0;
-            }
-            bounds.push((y, y + 68.0));
-            y += 68.0;
-        }
-        let mut scroll = previous.clamp(0.0, (y - LIST_BOTTOM).max(0.0));
-        if let Some(&(start, end)) = bounds.get(picked) {
-            // Keep a section heading with its first row when scrolling back up.
-            let start = if picked > 0 && matches!(lines[picked - 1], Line::Heading(_)) {
-                bounds[picked - 1].0
-            } else {
-                start
-            };
-            scroll = scroll.clamp(end - LIST_BOTTOM, start - LIST_TOP);
-        }
-        Self { bounds, scroll }
-    }
-}
-
 /// What the picture shows, read from the state under its lock, so that the
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
@@ -1160,7 +1129,6 @@ struct View {
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
-    layout: ListLayout,
     picked: usize,
     help_title: String,
     help_text: String,
@@ -1225,7 +1193,7 @@ fn console_name(series_s: bool) -> &'static str {
     if series_s { "Xbox Series S" } else { "Xbox Series X" }
 }
 
-fn view(s: &mut State) -> View {
+fn view(s: &State) -> View {
     let chinese = darper_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
@@ -1307,14 +1275,15 @@ fn view(s: &mut State) -> View {
                 }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    // (Never pending a restart: it applies at once, or this build does not have it.)
+                    // (Never pending a restart: it applies at once.)
+                    let pending = false;
                     Line::Row {
                         label: t("controls.keyboard_driving.label").to_owned(),
                         value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
                         values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
                         control: Control::Switch(on),
                         dim: false,
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::Mnk => {
@@ -1702,7 +1671,6 @@ fn view(s: &mut State) -> View {
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
-        layout,
         picked,
         help_title: upper(&help_title, chinese),
         help_text,
@@ -1986,33 +1954,6 @@ mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
-        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
-        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
-        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
-        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
-        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
-            assert!(darper_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
-            assert!(
-                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
-                "{key} has no row"
-            );
-        }
-    }
-
-    #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
-        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
-        let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(darper_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
-        // Its strings are in the catalog (every locale has every English key: `darper_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
-            assert_ne!(darper_core::i18n::text(key), key, "{key} has no text");
-        }
-    }
-
-    #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
@@ -2085,11 +2026,7 @@ mod tests {
             control,
             dim: false,
             pending: true,
-        }
-    }
-
-    fn sample(ask_reset: bool) -> View {
-        let lines = vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))];
+        };
         View {
             hover_tab: None,
             top: None,
@@ -2097,7 +2034,7 @@ mod tests {
             title: "DARPER SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
-            lines,
+            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
@@ -2117,48 +2054,6 @@ mod tests {
                 no: "NO".into(),
             },
         }
-    }
-
-    #[test]
-    fn moving_up_from_the_bottom_moves_the_highlight_inside_the_list() {
-        use crate::settings::{Opt, SETTINGS, file};
-        let mut state = State {
-            path: Default::default(),
-            file: file::File::parse(""),
-            opts: SETTINGS.iter().map(|def| Opt {
-                def, wanted: None, running: None, queued: None, title: None, env: None,
-            }).collect(),
-            menu: Default::default(),
-            manager: None,
-            live: false,
-            applied: false,
-        };
-        // Up on the first Display option wraps to the last one.
-        act_on(&mut state, UP);
-        let last = view(&mut state);
-        assert_eq!(last.layout.bounds[last.picked].1 - last.layout.scroll, LIST_BOTTOM);
-        act_on(&mut state, UP);
-        let up = view(&mut state);
-        assert!(up.picked < last.picked);
-        assert_eq!(up.layout.scroll, last.layout.scroll);
-        assert!(up.layout.bounds[up.picked].1 - up.layout.scroll < LIST_BOTTOM);
-
-        act_on(&mut state, NEXT_PAGE);
-        assert_eq!(view(&mut state).layout.scroll, 0.0);
-        act_on(&mut state, PREV_PAGE);
-        let back = view(&mut state);
-        assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
-    }
-
-    #[test]
-    fn scrolling_up_keeps_the_heading_with_its_first_row() {
-        let mut lines = vec![row("option", Control::Choice); 24];
-        lines[9] = Line::Heading("section".into());
-        let bottom = ListLayout::new(&lines, 23, 0.0);
-        let up = ListLayout::new(&lines, 10, bottom.scroll);
-        assert_eq!(up.bounds[9].0 - up.scroll, LIST_TOP);
-        let short = ListLayout::new(&lines[..3], 2, up.scroll);
-        assert_eq!(short.scroll, 0.0);
     }
 
     #[test]

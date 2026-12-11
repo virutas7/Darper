@@ -1141,6 +1141,7 @@
         "setting.vignette.about": "Przyciemnione rogi i krawędzie obrazu, także podczas celowania i szybkiej jazdy. Wyłączenie je usuwa. Tylko wersja 1.0.2.1.",
         "setting.vignette.label": "Winietowanie",
         "setting.weather_fix.about": "Eksperymentalne: naprawia zablokowaną pogodę w grze: wygasłe wstrzymania pogody, blokady pogody pozostawione przez skrypty oraz porę roku osiągniętego rozdziału fabuły. Pogoda nadal zmienia się powoli, według harmonogramu gry. Tylko wersja gry 1.0.2.1.",
-        "setting.weather_fix.label": "Poprawka pogody"
+        "setting.weather_fix.label": "Poprawka pogody",
+        "look.section.title_effects": "Efekty gry"
     }
 }

@@ -1142,6 +1142,7 @@
         "setting.vignette.about": "Gli angoli e i bordi scuriti dell'immagine, anche mirando o andando veloci. Disattivato li rimuove. Solo versione 1.0.2.1.",
         "setting.vignette.label": "Vignettatura",
         "setting.weather_fix.about": "Sperimentale: corregge il meteo bloccato del gioco: blocchi temporanei del meteo scaduti, blocchi del meteo lasciati dagli script e la stagione del capitolo della storia raggiunto. Il meteo cambia comunque lentamente, secondo il calendario del gioco. Solo versione 1.0.2.1 del gioco.",
-        "setting.weather_fix.label": "Correzione del meteo"
+        "setting.weather_fix.label": "Correzione del meteo",
+        "look.section.title_effects": "Effetti del gioco"
     }
 }

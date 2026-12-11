@@ -6232,7 +6232,7 @@ mod retire_tests {
     }
 
     fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
-        Entry { end, shadow, taken: false, upload: false, object: None }
+        Entry { end, shadow, taken: false, upload: false, object: None, allow_uav: false }
     }
 
     #[test]
@@ -6344,7 +6344,7 @@ mod carded_tests {
                 .map(|i| {
                     (
                         (0x1000 * (i + 1), 1),
-                        Entry { end: 0x1000 * (i + 1) + 0x1000, shadow: None, taken: false, upload: false, object: None },
+                        Entry { end: 0x1000 * (i + 1) + 0x1000, shadow: None, taken: false, upload: false, object: None, allow_uav: false },
                     )
                 })
                 .collect(),

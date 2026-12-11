@@ -400,6 +400,8 @@ pub(crate) fn pipelines_for(exe: Option<&Path>) -> Result<std::path::PathBuf> {
     let cfg = darper_core::Config::load()?;
     let settings = exe.map_or_else(std::path::PathBuf::new, |exe| title_settings(&cfg, &title_of(exe)));
     pipelines_dir(&cfg, &settings)
+}
+
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {
     matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
 }

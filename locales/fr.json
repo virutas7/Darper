@@ -1145,6 +1145,7 @@
         "setting.vignette.about": "Les coins et bords assombris de l'image, y compris en visant ou en allant vite. Désactivé les supprime. Version 1.0.2.1 uniquement.",
         "setting.vignette.label": "Vignettage",
         "setting.weather_fix.about": "Expérimental : corrige la météo bloquée du jeu : maintiens de météo expirés, verrous de météo laissés par les scripts et saison du chapitre de l'histoire atteint. La météo change toujours lentement, selon le calendrier du jeu. Version 1.0.2.1 du jeu uniquement.",
-        "setting.weather_fix.label": "Correctif météo"
+        "setting.weather_fix.label": "Correctif météo",
+        "look.section.title_effects": "Effets du jeu"
     }
 }
